@@ -619,6 +619,12 @@ async function cargarEstadoTurno(){
     cuentaCorriente = [];
   }
   normalizarPagos(!!turnosCerrados[key]);
+  // El formulario de cuenta corriente arranca limpio en cada turno: el cliente solo
+  // se conserva entre ítems del MISMO turno, nunca se arrastra de un turno a otro.
+  ccClienteVal = '';
+  ccTipo = null;
+  ccManualAbierto = false;
+  ccAvisoIgnorado = '';
   syncCuentaCorriente();
 }
 
