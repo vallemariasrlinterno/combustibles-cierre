@@ -315,24 +315,36 @@ const PICOS = [
   {pico:16, surtidor:4, cara:8, producto:'Kerosene'},
 ];
 const PRODUCTOS = ['Nafta Super','V-Power Nafta','V-Power Diesel','Evolux','Kerosene'];
+// ═══ Nombres que SE VEN en pantalla, PDF y reportes ═══
+// Los identificadores internos de arriba ('Nafta Super', 'V-Power Diesel', …) NO se tocan:
+// son las claves con las que ya están guardados los turnos, los precios y las cuentas
+// corrientes en Firebase. Esta tabla es solo la traducción a cómo los llama la estación.
+const NOMBRES_PRODUCTO = {
+  'Nafta Super':    'Super',
+  'V-Power Nafta':  'V Power Nafta',
+  'V-Power Diesel': 'V Power Diesel',
+  'Evolux':         'Evolux (Gas Oil)',
+  'Kerosene':       'Kerosene',
+};
+function nombreProducto(p){ return NOMBRES_PRODUCTO[p] || p || ''; }
 // Orden y agrupamiento de la PLANILLA DE PAPEL, para que cargar sea copiar fila por fila.
 // 'etiqueta' es como figura en el papel; 'producto' es el que usan los cálculos:
-// Súper y Súper C son el MISMO combustible y suman juntos en los totales.
+// Super y Super C son el MISMO combustible y suman juntos en los totales.
 const GRUPOS_PLANILLA = [
-  {etiqueta:'Nafta Súper',          producto:'Nafta Super',    picos:[1,4]},
-  {etiqueta:'Nafta V-Power Nitro',  producto:'V-Power Nafta',  picos:[3,6]},
-  {etiqueta:'Nafta Súper C',        producto:'Nafta Super',    picos:[2,5]},
-  {etiqueta:'V-Power Diesel Nitro', producto:'V-Power Diesel', picos:[7,10,11,14]},
-  {etiqueta:'Fórmula Diesel (Evolux)', producto:'Evolux',      picos:[8,9,12,13]},
-  {etiqueta:'Kerosene',             producto:'Kerosene',       picos:[15,16]},
+  {etiqueta:'Super',            producto:'Nafta Super',    picos:[1,4]},
+  {etiqueta:'V Power Nafta',    producto:'V-Power Nafta',  picos:[3,6]},
+  {etiqueta:'Super C',          producto:'Nafta Super',    picos:[2,5]},
+  {etiqueta:'V Power Diesel',   producto:'V-Power Diesel', picos:[7,10,11,14]},
+  {etiqueta:'Evolux (Gas Oil)', producto:'Evolux',         picos:[8,9,12,13]},
+  {etiqueta:'Kerosene',         producto:'Kerosene',       picos:[15,16]},
 ];
-// Cómo se llama cada pico en la planilla de papel (Súper C se distingue de Súper,
+// Cómo se llama cada pico en la planilla de papel (Super C se distingue de Super,
 // aunque para los totales sean el mismo combustible).
 function etiquetaPico(numPico){
   const g = GRUPOS_PLANILLA.find(x=>x.picos.includes(numPico));
   if(g) return g.etiqueta;
   const p = PICOS.find(x=>x.pico===numPico);
-  return p ? p.producto : '';
+  return p ? nombreProducto(p.producto) : '';
 }
 // Los picos en el orden en que se ven en pantalla (= el de la planilla de papel)
 function picosEnOrdenPlanilla(){
@@ -346,12 +358,18 @@ function picosEnOrdenPlanilla(){
   return out;
 }
 const PRODUCT_COLORS = {
+  // por identificador interno
   'Nafta Super': '#DC2626',
   'V-Power Nafta': '#16A34A',
-  'Nafta Super C': '#DC2626',
   'V-Power Diesel': '#0EA5E9',
   'Evolux': '#1a1a1a',
   'Kerosene': '#9ca3af',
+  // por nombre visible, para cuando el color se busca con la etiqueta
+  'Super': '#DC2626',
+  'Super C': '#DC2626',
+  'V Power Nafta': '#16A34A',
+  'V Power Diesel': '#0EA5E9',
+  'Evolux (Gas Oil)': '#1a1a1a',
 };
 const MEDIOS_PAGO = [
   {id:'efectivo', label:'Efectivo'},
@@ -1067,7 +1085,7 @@ function agregarCuentaCorriente(){
   ccTipo = null;
   ccManualAbierto = false;
   renderOperador();
-  toast(`✓ ${producto} agregado a la cuenta de ${cliente}`,'success');
+  toast(`✓ ${nombreProducto(producto)} agregado a la cuenta de ${cliente}`,'success');
 }
 
 function eliminarCuentaCorriente(id){
@@ -1081,7 +1099,7 @@ function renderCuentaCorriente(cerrado){
     <td>${r.fecha}</td>
     <td style="text-align:right">${r.litros.toLocaleString('es-AR',{maximumFractionDigits:2})}</td>
     <td>${esc(r.cliente)}</td>
-    <td><span class="producto-dot" style="background:${PRODUCT_COLORS[r.producto]||'#6b7280'}"></span>${esc(r.producto)}</td>
+    <td><span class="producto-dot" style="background:${PRODUCT_COLORS[r.producto]||'#6b7280'}"></span>${esc(nombreProducto(r.producto))}</td>
     <td style="text-align:right">$${r.importe.toLocaleString('es-AR',{maximumFractionDigits:0})}</td>
     <td>${cerrado?'':`<button class="btn btn-sm btn-danger" onclick="eliminarCuentaCorriente('${r.id}')"><i class="ti ti-trash"></i></button>`}</td>
   </tr>`).join('');
@@ -1126,7 +1144,7 @@ function renderCuentaCorriente(cerrado){
       <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:flex-end">
         <div style="min-width:170px"><label>Combustible</label>
           <select id="cc-producto" onchange="calcCombustibleCC('litros')">
-            ${PRODUCTOS.filter(p=>p!=='Kerosene').map(p=>`<option value="${p}">${p}</option>`).join('')}
+            ${PRODUCTOS.filter(p=>p!=='Kerosene').map(p=>`<option value="${p}">${nombreProducto(p)}</option>`).join('')}
           </select></div>
         <div style="min-width:130px"><label>Litros</label>
           <input type="text" inputmode="decimal" id="cc-litros" placeholder="Ej: 21,82" autocomplete="off"
@@ -1220,7 +1238,7 @@ function renderOperador(){
     const esKerosene = p==='Kerosene';
     const disabled = cerrado || (esKerosene && !kerosenoActivo);
     return `<div class="precio-box">
-      <label style="color:${color};font-weight:700;font-size:14px"><span class="producto-dot" style="background:${color}"></span>${p}</label>
+      <label style="color:${color};font-weight:700;font-size:14px"><span class="producto-dot" style="background:${color}"></span>${nombreProducto(p)}${p==='Nafta Super'?' <span style="font-weight:500;font-size:11px;color:#6b7280">y Super C — mismo precio</span>':''}</label>
       <div class="precio-input-wrap">
         <span class="peso-sign">$</span>
         <input type="text" inputmode="numeric" class="${filled?'campo-cargado':'campo-vacio'}" autocomplete="off" id="precio_${slug(p)}"
@@ -1414,7 +1432,7 @@ function renderTotales(){
   document.getElementById('totales-wrap').innerHTML =
     porProducto.map(p=>{
       const color = PRODUCT_COLORS[p.producto]||'#6b7280';
-      return `<div class="total-line"><span><span class="producto-dot" style="background:${color}"></span><span style="font-weight:700;color:${color}">${p.producto}</span> <span style="color:#9ca3af">(${p.litros.toLocaleString('es-AR',{maximumFractionDigits:1})} L)</span></span><span style="font-weight:700;font-size:15px">$${p.importe.toLocaleString('es-AR',{maximumFractionDigits:0})}</span></div>`;
+      return `<div class="total-line"><span><span class="producto-dot" style="background:${color}"></span><span style="font-weight:700;color:${color}">${nombreProducto(p.producto)}</span> <span style="color:#9ca3af">(${p.litros.toLocaleString('es-AR',{maximumFractionDigits:1})} L)</span></span><span style="font-weight:700;font-size:15px">$${p.importe.toLocaleString('es-AR',{maximumFractionDigits:0})}</span></div>`;
     }).join('')
     + `<div class="total-line grand"><span>TOTAL COMBUSTIBLES</span><span>$${totalCombustibles.toLocaleString('es-AR',{maximumFractionDigits:0})}</span></div>`;
 
@@ -1530,8 +1548,8 @@ function validarCierre(){
   PICOS.forEach(p=>{
     if(p.producto==='Kerosene' && !kerosenoActivo) return; // excepción: inactivo
     const m = mediciones.find(x=>x && x.pico===p.pico) || {inicial:null, final:null};
-    if(m.inicial==null || m.final==null) errores.push(`Falta cargar el Pico ${p.pico} — ${p.producto} (Surtidor ${p.surtidor}, Cara ${p.cara})`);
-    else if(m.final < m.inicial) errores.push(`Pico ${p.pico} — ${p.producto}: el Final no puede ser menor al Inicial`);
+    if(m.inicial==null || m.final==null) errores.push(`Falta cargar el Pico ${p.pico} — ${etiquetaPico(p.pico)} (Surtidor ${p.surtidor}, Cara ${p.cara})`);
+    else if(m.final < m.inicial) errores.push(`Pico ${p.pico} — ${etiquetaPico(p.pico)}: el Final no puede ser menor al Inicial`);
   });
   return errores;
 }
@@ -1773,12 +1791,12 @@ async function renderAdmContent(){
         <div><label style="font-size:11px;color:#6b7280;display:block">Desde</label><input type="date" value="${ccDesde}" min="${MIN}" max="${T.fk}" onchange="ccDesde=this.value;renderAdmContent()" style="width:auto;margin:0;padding:6px 8px;font-size:13px"></div>
         <div><label style="font-size:11px;color:#6b7280;display:block">Hasta</label><input type="date" value="${ccHasta}" min="${MIN}" max="${T.fk}" onchange="ccHasta=this.value;renderAdmContent()" style="width:auto;margin:0;padding:6px 8px;font-size:13px"></div>
         <div><label style="font-size:11px;color:#6b7280;display:block">Cliente</label><select onchange="ccClienteF=this.value;renderAdmContent()" style="width:auto;margin:0;padding:6px 8px;font-size:13px"><option value="Todos">Todos</option>${clientesTodos.map(c=>`<option ${ccClienteF===c?'selected':''}>${esc(c)}</option>`).join('')}</select></div>
-        <div><label style="font-size:11px;color:#6b7280;display:block">Combustible</label><select onchange="ccProductoF=this.value;renderAdmContent()" style="width:auto;margin:0;padding:6px 8px;font-size:13px"><option value="Todos">Todos</option>${PRODUCTOS.map(p=>`<option ${ccProductoF===p?'selected':''}>${p}</option>`).join('')}</select></div>
+        <div><label style="font-size:11px;color:#6b7280;display:block">Combustible</label><select onchange="ccProductoF=this.value;renderAdmContent()" style="width:auto;margin:0;padding:6px 8px;font-size:13px"><option value="Todos">Todos</option>${PRODUCTOS.map(p=>`<option value="${p}" ${ccProductoF===p?'selected':''}>${nombreProducto(p)}</option>`).join('')}</select></div>
         <div><label style="font-size:11px;color:#6b7280;display:block">Ordenar por</label><select onchange="ccOrden=this.value;renderAdmContent()" style="width:auto;margin:0;padding:6px 8px;font-size:13px"><option value="fecha" ${ccOrden==='fecha'?'selected':''}>Fecha (recientes)</option><option value="litros" ${ccOrden==='litros'?'selected':''}>Litros (mayor)</option><option value="importe" ${ccOrden==='importe'?'selected':''}>Importe (mayor)</option></select></div>
       </div>
     </div>
     <div class="card" style="margin-bottom:1rem;border:2px solid #185FA5">
-      <div class="section-title" style="display:flex;justify-content:space-between;flex-wrap:wrap;gap:6px"><span><i class="ti ti-users"></i> Deuda por cliente <span style="font-weight:400;font-size:12px;color:#6b7280">(saldo histórico: fiado − cobrado)</span></span><span style="font-size:13px;color:#6b7280">En el rango: ${filas.length} operaci${filas.length===1?'ón':'ones'} · <strong>${totLit.toLocaleString('es-AR',{maximumFractionDigits:1})} L</strong> · <strong style="color:#A32D2D">$${totImp.toLocaleString('es-AR',{maximumFractionDigits:0})}</strong></span></div>
+      <div class="section-title" style="display:flex;justify-content:space-between;flex-wrap:wrap;gap:6px"><span><i class="ti ti-users"></i> Deuda por cliente <span style="font-weight:400;font-size:12px;color:#6b7280">(saldo histórico: fiado − cobrado)</span>${ccProductoF!=='Todos'?` <span style="font-weight:400;font-size:12px;color:#A32D2D">· el saldo es el TOTAL del cliente, no solo ${nombreProducto(ccProductoF)} (los pagos no se dividen por combustible)</span>`:''}</span><span style="font-size:13px;color:#6b7280">En el rango: ${filas.length} operaci${filas.length===1?'ón':'ones'} · <strong>${totLit.toLocaleString('es-AR',{maximumFractionDigits:1})} L</strong> · <strong style="color:#A32D2D">$${totImp.toLocaleString('es-AR',{maximumFractionDigits:0})}</strong></span></div>
       <div class="table-wrap"><table><thead><tr><th>Cliente</th><th style="text-align:right">Operaciones</th><th style="text-align:right">Litros</th><th style="text-align:right">Fiado</th><th style="text-align:right">Cobrado</th><th style="text-align:right">SALDO</th></tr></thead><tbody>
       ${clientesOrden.map(([cli,v])=>{
         const saldo = v.fiado - v.cobrado;
@@ -1809,7 +1827,7 @@ async function renderAdmContent(){
     <div class="card">
       <div class="section-title"><i class="ti ti-list-details"></i> Detalle de operaciones</div>
       <div class="table-wrap"><table><thead><tr><th>Fecha</th><th>Planilla</th><th>Cliente</th><th>Combustible</th><th style="text-align:right">Litros</th><th style="text-align:right">Importe</th></tr></thead><tbody>
-      ${filas.map(f=>`<tr><td>${fkDisplay(f.fk)}</td><td>${pStr(f.planilla)}</td><td>${esc(f.cliente)}</td><td><span class="producto-dot" style="background:${PRODUCT_COLORS[f.producto]||'#6b7280'}"></span>${esc(f.producto)}</td><td style="text-align:right">${f.litros.toLocaleString('es-AR',{maximumFractionDigits:2})}</td><td style="text-align:right;font-weight:600">$${f.importe.toLocaleString('es-AR',{maximumFractionDigits:0})}</td></tr>`).join('') || '<tr><td colspan="6" style="text-align:center;color:#9ca3af">Sin operaciones</td></tr>'}
+      ${filas.map(f=>`<tr><td>${fkDisplay(f.fk)}</td><td>${pStr(f.planilla)}</td><td>${esc(f.cliente)}</td><td><span class="producto-dot" style="background:${PRODUCT_COLORS[f.producto]||'#6b7280'}"></span>${esc(nombreProducto(f.producto))}</td><td style="text-align:right">${f.litros.toLocaleString('es-AR',{maximumFractionDigits:2})}</td><td style="text-align:right;font-weight:600">$${f.importe.toLocaleString('es-AR',{maximumFractionDigits:0})}</td></tr>`).join('') || '<tr><td colspan="6" style="text-align:center;color:#9ca3af">Sin operaciones</td></tr>'}
       </tbody></table></div>
     </div>`;
   } else if(admSection==='litros'){
@@ -1838,13 +1856,13 @@ async function renderAdmContent(){
       <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:flex-end">
         <div><label style="font-size:11px;color:#6b7280;display:block">Desde</label><input type="date" value="${ltDesde}" min="${MIN}" max="${T.fk}" onchange="ltDesde=this.value;renderAdmContent()" style="width:auto;margin:0;padding:6px 8px;font-size:13px"></div>
         <div><label style="font-size:11px;color:#6b7280;display:block">Hasta</label><input type="date" value="${ltHasta}" min="${MIN}" max="${T.fk}" onchange="ltHasta=this.value;renderAdmContent()" style="width:auto;margin:0;padding:6px 8px;font-size:13px"></div>
-        <div><label style="font-size:11px;color:#6b7280;display:block">Combustible</label><select onchange="ltProductoF=this.value;renderAdmContent()" style="width:auto;margin:0;padding:6px 8px;font-size:13px"><option value="Todos">Todos</option>${PRODUCTOS.map(p=>`<option ${ltProductoF===p?'selected':''}>${p}</option>`).join('')}</select></div>
+        <div><label style="font-size:11px;color:#6b7280;display:block">Combustible</label><select onchange="ltProductoF=this.value;renderAdmContent()" style="width:auto;margin:0;padding:6px 8px;font-size:13px"><option value="Todos">Todos</option>${PRODUCTOS.map(p=>`<option value="${p}" ${ltProductoF===p?'selected':''}>${nombreProducto(p)}</option>`).join('')}</select></div>
       </div>
     </div>
     <div class="card" style="margin-bottom:1rem;border:2px solid #185FA5">
       <div class="section-title" style="display:flex;justify-content:space-between;flex-wrap:wrap;gap:6px"><span><i class="ti ti-sum"></i> Total del rango</span><span style="font-size:14px"><strong>${totL.toLocaleString('es-AR',{maximumFractionDigits:1})} L</strong> · <strong>$${totI.toLocaleString('es-AR',{maximumFractionDigits:0})}</strong></span></div>
       <div class="table-wrap"><table><thead><tr><th>Combustible</th><th style="text-align:right">Litros</th><th style="text-align:right">Importe</th></tr></thead><tbody>
-      ${Object.entries(porProd).sort((a,b)=>b[1].litros-a[1].litros).map(([pr,v])=>`<tr><td><span class="producto-dot" style="background:${PRODUCT_COLORS[pr]||'#6b7280'}"></span><span style="font-weight:700;color:${PRODUCT_COLORS[pr]||'#374151'}">${pr}</span></td><td style="text-align:right">${v.litros.toLocaleString('es-AR',{maximumFractionDigits:1})}</td><td style="text-align:right;font-weight:600">$${v.importe.toLocaleString('es-AR',{maximumFractionDigits:0})}</td></tr>`).join('') || '<tr><td colspan="3" style="text-align:center;color:#9ca3af">Sin ventas en el rango</td></tr>'}
+      ${Object.entries(porProd).sort((a,b)=>b[1].litros-a[1].litros).map(([pr,v])=>`<tr><td><span class="producto-dot" style="background:${PRODUCT_COLORS[pr]||'#6b7280'}"></span><span style="font-weight:700;color:${PRODUCT_COLORS[pr]||'#374151'}">${nombreProducto(pr)}</span></td><td style="text-align:right">${v.litros.toLocaleString('es-AR',{maximumFractionDigits:1})}</td><td style="text-align:right;font-weight:600">$${v.importe.toLocaleString('es-AR',{maximumFractionDigits:0})}</td></tr>`).join('') || '<tr><td colspan="3" style="text-align:center;color:#9ca3af">Sin ventas en el rango</td></tr>'}
       </tbody></table></div>
     </div>
     <div class="card">
@@ -1999,13 +2017,13 @@ function imprimirTurno(numPlanilla){
     return `<tr><td>${p.surtidor}</td><td>${p.cara}</td><td>Pico ${p.pico}</td><td>${etiquetaPico(p.pico)}</td><td style="text-align:right">${m.inicial!=null?String(m.inicial).padStart(6,'0'):'—'}</td><td style="text-align:right">${m.final!=null?String(m.final).padStart(6,'0'):'—'}</td><td style="text-align:right">${litros.toLocaleString('es-AR',{maximumFractionDigits:1})}</td></tr>`;
   }).join('');
   const preciosPdf = (c.precios && typeof c.precios==='object') ? c.precios : {};
-  const filasProductos = c.porProducto.map(p=>`<tr><td>${p.producto}</td><td style="text-align:right">$${(preciosPdf[p.producto]||0).toLocaleString('es-AR')}</td><td style="text-align:right">${(p.litros||0).toLocaleString('es-AR',{maximumFractionDigits:1})}</td><td style="text-align:right">$${(p.importe||0).toLocaleString('es-AR',{maximumFractionDigits:0})}</td></tr>`).join('');
+  const filasProductos = c.porProducto.map(p=>`<tr><td>${nombreProducto(p.producto)}</td><td style="text-align:right">$${(preciosPdf[p.producto]||0).toLocaleString('es-AR')}</td><td style="text-align:right">${(p.litros||0).toLocaleString('es-AR',{maximumFractionDigits:1})}</td><td style="text-align:right">$${(p.importe||0).toLocaleString('es-AR',{maximumFractionDigits:0})}</td></tr>`).join('');
   const noEfectivoPdf = MEDIOS_PAGO.filter(m=>m.id!=='efectivo');
   const filasResta = noEfectivoPdf.map(m=>`<tr><td>− ${m.label}</td><td style="text-align:right">$${(c.pagos[m.id]||0).toLocaleString('es-AR')}</td></tr>`).join('');
   const totalNoEfectivoPdf = noEfectivoPdf.reduce((s,m)=>s+(c.pagos[m.id]||0),0);
   const efectivoEsperadoPdf = c.totalCombustibles - totalNoEfectivoPdf;
   const cc = c.cuentaCorriente || [];
-  const filasCC = cc.map(r=>`<tr><td>${r.fecha}</td><td style="text-align:right">${r.litros.toLocaleString('es-AR',{maximumFractionDigits:2})}</td><td>${esc(r.cliente)}</td><td>${esc(r.producto)}</td><td style="text-align:right">$${r.importe.toLocaleString('es-AR')}</td></tr>`).join('');
+  const filasCC = cc.map(r=>`<tr><td>${r.fecha}</td><td style="text-align:right">${r.litros.toLocaleString('es-AR',{maximumFractionDigits:2})}</td><td>${esc(r.cliente)}</td><td>${esc(nombreProducto(r.producto))}</td><td style="text-align:right">$${r.importe.toLocaleString('es-AR')}</td></tr>`).join('');
   const totalCC = cc.reduce((s,r)=>s+(r.importe||0),0);
   const win = window.open('','_blank');
   win.document.write(`
@@ -2078,7 +2096,7 @@ function buildGraficoSemanal(turnosRango){
     return '$'+Math.round(val);
   };
   const btnMetrica = (val,txt)=>`<button class="btn btn-sm ${rptMetrica===val?'btn-primary':''}" onclick="setRptMetrica('${val}')">${txt}</button>`;
-  const optProd = ['Todos',...PRODUCTOS].map(pr=>`<option value="${pr}" ${rptProducto===pr?'selected':''}>${pr}</option>`).join('');
+  const optProd = ['Todos',...PRODUCTOS].map(pr=>`<option value="${pr}" ${rptProducto===pr?'selected':''}>${pr==='Todos'?pr:nombreProducto(pr)}</option>`).join('');
   const controles = `<div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">
       ${btnMetrica('pesos','$ Pesos')}
       ${btnMetrica('litros','Litros')}
@@ -2184,7 +2202,7 @@ function renderReporteRango(cerrados){
             <th style="text-align:right;padding:5px 8px;color:#6b7280;font-weight:500;border-bottom:1px solid #e5e7eb;background:#f9fafb">Total</th>
           </tr></thead><tbody>
           ${Object.entries(resumen).filter(([,v])=>v.litros>0).sort((a,b)=>b[1].importe-a[1].importe).map(([prod,v])=>`<tr>
-            <td style="padding:5px 8px;border-bottom:1px solid #f3f4f6"><span class="producto-dot" style="background:${PRODUCT_COLORS[prod]||'#6b7280'}"></span>${prod}</td>
+            <td style="padding:5px 8px;border-bottom:1px solid #f3f4f6"><span class="producto-dot" style="background:${PRODUCT_COLORS[prod]||'#6b7280'}"></span>${nombreProducto(prod)}</td>
             <td style="padding:5px 8px;text-align:right;border-bottom:1px solid #f3f4f6">${v.litros.toLocaleString('es-AR',{maximumFractionDigits:1})}</td>
             <td style="padding:5px 8px;text-align:right;border-bottom:1px solid #f3f4f6;font-weight:600">$${v.importe.toLocaleString('es-AR',{maximumFractionDigits:0})}</td>
           </tr>`).join('') || '<tr><td colspan="3" style="text-align:center;color:#9ca3af;padding:1rem">Sin ventas</td></tr>'}
