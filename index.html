@@ -202,7 +202,7 @@ async function fbLoad(docName, base){
 
     <div class="card">
       <div class="section-title"><i class="ti ti-gauge"></i> Lectura de surtidores <span style="font-weight:400;color:#6b7280">— Aforadores mecánicos</span></div>
-      <div style="background:#FAEEDA;color:#633806;border-radius:10px;padding:12px 16px;margin-bottom:1rem;font-size:16px;font-weight:800;display:flex;align-items:center;gap:10px"><i class="ti ti-arrow-right" style="font-size:20px"></i> De frente a cada surtidor, los picos deben leerse de IZQUIERDA a DERECHA</div>
+      <div style="background:#FAEEDA;color:#633806;border-radius:10px;padding:12px 16px;margin-bottom:1rem;font-size:16px;font-weight:800;display:flex;align-items:center;gap:10px"><i class="ti ti-arrow-right" style="font-size:20px"></i> Las lecturas van en el MISMO orden que la planilla de papel — copiá fila por fila</div>
       <div id="mediciones-wrap"></div>
       <div id="avisos-mediciones-wrap"></div>
     </div>
@@ -315,6 +315,36 @@ const PICOS = [
   {pico:16, surtidor:4, cara:8, producto:'Kerosene'},
 ];
 const PRODUCTOS = ['Nafta Super','V-Power Nafta','V-Power Diesel','Evolux','Kerosene'];
+// Orden y agrupamiento de la PLANILLA DE PAPEL, para que cargar sea copiar fila por fila.
+// 'etiqueta' es como figura en el papel; 'producto' es el que usan los cálculos:
+// Súper y Súper C son el MISMO combustible y suman juntos en los totales.
+const GRUPOS_PLANILLA = [
+  {etiqueta:'Nafta Súper',          producto:'Nafta Super',    picos:[1,4]},
+  {etiqueta:'Nafta V-Power Nitro',  producto:'V-Power Nafta',  picos:[3,6]},
+  {etiqueta:'Nafta Súper C',        producto:'Nafta Super',    picos:[2,5]},
+  {etiqueta:'V-Power Diesel Nitro', producto:'V-Power Diesel', picos:[7,10,11,14]},
+  {etiqueta:'Fórmula Diesel (Evolux)', producto:'Evolux',      picos:[8,9,12,13]},
+  {etiqueta:'Kerosene',             producto:'Kerosene',       picos:[15,16]},
+];
+// Cómo se llama cada pico en la planilla de papel (Súper C se distingue de Súper,
+// aunque para los totales sean el mismo combustible).
+function etiquetaPico(numPico){
+  const g = GRUPOS_PLANILLA.find(x=>x.picos.includes(numPico));
+  if(g) return g.etiqueta;
+  const p = PICOS.find(x=>x.pico===numPico);
+  return p ? p.producto : '';
+}
+// Los picos en el orden en que se ven en pantalla (= el de la planilla de papel)
+function picosEnOrdenPlanilla(){
+  const out=[];
+  GRUPOS_PLANILLA.forEach(g=>g.picos.forEach(n=>{
+    const p = PICOS.find(x=>x.pico===n);
+    if(p) out.push(p);
+  }));
+  // red de seguridad: cualquier pico que no esté en un grupo va al final
+  PICOS.forEach(p=>{ if(!out.includes(p)) out.push(p); });
+  return out;
+}
 const PRODUCT_COLORS = {
   'Nafta Super': '#DC2626',
   'V-Power Nafta': '#16A34A',
@@ -1202,46 +1232,42 @@ function renderOperador(){
   }).join('');
   renderAvisosPrecios();
 
-  // Mediciones agrupadas por surtidor y por cara, con separador visual entre caras
+  // Mediciones agrupadas por producto, en el MISMO orden que la planilla de papel,
+  // para que cargar sea copiar fila por fila sin buscar.
   let html='';
-  let surActual=null;
-  let caraActual=null;
-  PICOS.forEach(p=>{
-    if(p.surtidor!==surActual){
-      if(surActual!==null) html+='</tbody></table></div></div>';
-      surActual=p.surtidor;
-      caraActual=null;
-      const esSurtidorKerosene = p.producto==='Kerosene';
-      const badgeKerosene = esSurtidorKerosene ? `<span class="badge ${kerosenoActivo?'badge-ok':'badge-out'}" style="margin-left:auto;font-size:11px">${kerosenoActivo?'ACTIVO':'INACTIVO'}</span>${!cerrado?`<button class="btn btn-sm" style="background:#fff" onclick="toggleKeroseno()"><i class="ti ti-${kerosenoActivo?'toggle-right':'toggle-left'}"></i> ${kerosenoActivo?'Desactivar':'Activar'}</button>`:''}` : '';
-      const estiloKerosene = esSurtidorKerosene ? (kerosenoActivo
-        ? 'background:#EAF3DE;color:#27500A;border-bottom-color:#3B6D11'
-        : 'background:#FCEBEB;color:#A32D2D;border-bottom-color:#A32D2D') : '';
-      html+=`<div class="surtidor-group"><div class="surtidor-title" style="${estiloKerosene}"><i class="ti ti-gas-station"></i> Surtidor ${p.surtidor}${badgeKerosene}</div><div class="table-wrap"><table>
-        <thead><tr><th>Pico</th><th>Producto</th><th>Inicial</th><th>Final</th><th>Litros</th></tr></thead><tbody>`;
-    }
-    if(p.cara!==caraActual){
-      caraActual=p.cara;
-      html+=`<tr class="cara-header-row"><td colspan="5"><i class="ti ti-corner-down-right"></i> Cara ${p.cara}</td></tr>`;
-    }
-    const m = mediciones.find(x=>x && x.pico===p.pico) || {inicial:null, final:null, id:`p${p.pico}`};
-    const esKerosenePico = p.producto==='Kerosene';
-    const inactivo = esKerosenePico && !kerosenoActivo;
-    const litros = (!inactivo && m.final!=null && m.inicial!=null) ? Math.max(0,(m.final-m.inicial)) : 0;
-    const color = PRODUCT_COLORS[p.producto]||'#6b7280';
-    const filaClass = (p.cara%2===0 ? 'fila-cara-par' : 'fila-cara-impar') + (inactivo ? ' fila-inactiva' : '');
-    const hayError = (!inactivo && m.inicial!=null && m.final!=null && m.final<m.inicial);
-    const inicialClass = hayError ? 'campo-error' : (m.inicial!=null?'campo-cargado':'campo-vacio');
-    const finalClass = hayError ? 'campo-error' : (m.final!=null?'campo-cargado':'campo-vacio');
-    const disabledInput = cerrado || inactivo;
-    html+=`<tr class="${filaClass}">
-      <td><strong>Pico ${p.pico}</strong></td>
-      <td style="border-left:4px solid ${color}"><span class="producto-dot" style="background:${color}"></span><span style="color:${color};font-weight:600">${p.producto}</span></td>
-      <td><input class="medicion-input ${inicialClass}" type="text" inputmode="numeric" maxlength="6" autocomplete="off" id="minp_${p.pico}_inicial" placeholder="000000" value="${inactivo?'':(m.inicial!=null?String(m.inicial).padStart(6,'0'):'')}" ${disabledInput?'disabled':''} oninput="this.value=this.value.replace(/[^0-9]/g,'').slice(0,6)" onblur="actualizarMedicion('${m.id}','inicial',this)" onkeydown="if(event.key==='Enter'){event.preventDefault();const _id=this.id;this.blur();avanzarSiguienteCelda(_id);}"></td>
-      <td><input class="medicion-input ${finalClass}" type="text" inputmode="numeric" maxlength="6" autocomplete="off" id="minp_${p.pico}_final" placeholder="000000" value="${inactivo?'':(m.final!=null?String(m.final).padStart(6,'0'):'')}" ${disabledInput?'disabled':''} oninput="this.value=this.value.replace(/[^0-9]/g,'').slice(0,6)" onblur="actualizarMedicion('${m.id}','final',this)" onkeydown="if(event.key==='Enter'){event.preventDefault();const _id=this.id;this.blur();avanzarSiguienteCelda(_id);}"></td>
-      <td class="litros-badge">${inactivo?'—':litros.toLocaleString('es-AR',{maximumFractionDigits:1})}</td>
-    </tr>`;
+  GRUPOS_PLANILLA.forEach(g=>{
+    const esKeroseneGrupo = g.producto==='Kerosene';
+    const color = PRODUCT_COLORS[g.producto]||'#6b7280';
+    const badgeKerosene = esKeroseneGrupo
+      ? `<span class="badge ${kerosenoActivo?'badge-ok':'badge-out'}" style="margin-left:auto;font-size:11px">${kerosenoActivo?'ACTIVO':'INACTIVO'}</span>${!cerrado?`<button class="btn btn-sm" style="background:#fff" onclick="toggleKeroseno()"><i class="ti ti-${kerosenoActivo?'toggle-right':'toggle-left'}"></i> ${kerosenoActivo?'Desactivar':'Activar'}</button>`:''}`
+      : '';
+    const estiloTitulo = esKeroseneGrupo
+      ? (kerosenoActivo ? 'background:#EAF3DE;color:#27500A;border-bottom-color:#3B6D11'
+                        : 'background:#FCEBEB;color:#A32D2D;border-bottom-color:#A32D2D')
+      : `background:#F7F8FA;color:${color};border-bottom-color:${color}`;
+    html+=`<div class="surtidor-group"><div class="surtidor-title" style="${estiloTitulo}"><span class="producto-dot" style="background:${color};width:13px;height:13px"></span> ${g.etiqueta}${badgeKerosene}</div><div class="table-wrap"><table>
+      <thead><tr><th>Pico</th><th>Ubicación</th><th>Inicial</th><th>Final</th><th>Litros</th></tr></thead><tbody>`;
+    g.picos.forEach((numPico, i)=>{
+      const p = PICOS.find(x=>x.pico===numPico);
+      if(!p) return;
+      const m = mediciones.find(x=>x && x.pico===p.pico) || {inicial:null, final:null, id:`p${p.pico}`};
+      const inactivo = esKeroseneGrupo && !kerosenoActivo;
+      const litros = (!inactivo && m.final!=null && m.inicial!=null) ? Math.max(0,(m.final-m.inicial)) : 0;
+      const filaClass = (i%2===1 ? 'fila-cara-par' : 'fila-cara-impar') + (inactivo ? ' fila-inactiva' : '');
+      const hayError = (!inactivo && m.inicial!=null && m.final!=null && m.final<m.inicial);
+      const inicialClass = hayError ? 'campo-error' : (m.inicial!=null?'campo-cargado':'campo-vacio');
+      const finalClass = hayError ? 'campo-error' : (m.final!=null?'campo-cargado':'campo-vacio');
+      const disabledInput = cerrado || inactivo;
+      html+=`<tr class="${filaClass}">
+        <td style="border-left:4px solid ${color}"><strong>Pico ${p.pico}</strong></td>
+        <td style="font-size:12.5px;color:#6b7280;white-space:nowrap">Surtidor ${p.surtidor} · Cara ${p.cara}</td>
+        <td><input class="medicion-input ${inicialClass}" type="text" inputmode="numeric" maxlength="6" autocomplete="off" id="minp_${p.pico}_inicial" placeholder="000000" value="${inactivo?'':(m.inicial!=null?String(m.inicial).padStart(6,'0'):'')}" ${disabledInput?'disabled':''} oninput="this.value=this.value.replace(/[^0-9]/g,'').slice(0,6)" onblur="actualizarMedicion('${m.id}','inicial',this)" onkeydown="if(event.key==='Enter'){event.preventDefault();const _id=this.id;this.blur();avanzarSiguienteCelda(_id);}"></td>
+        <td><input class="medicion-input ${finalClass}" type="text" inputmode="numeric" maxlength="6" autocomplete="off" id="minp_${p.pico}_final" placeholder="000000" value="${inactivo?'':(m.final!=null?String(m.final).padStart(6,'0'):'')}" ${disabledInput?'disabled':''} oninput="this.value=this.value.replace(/[^0-9]/g,'').slice(0,6)" onblur="actualizarMedicion('${m.id}','final',this)" onkeydown="if(event.key==='Enter'){event.preventDefault();const _id=this.id;this.blur();avanzarSiguienteCelda(_id);}"></td>
+        <td class="litros-badge">${inactivo?'—':litros.toLocaleString('es-AR',{maximumFractionDigits:1})}</td>
+      </tr>`;
+    });
+    html+='</tbody></table></div></div>';
   });
-  html+='</tbody></table></div></div>';
   document.getElementById('mediciones-wrap').innerHTML=html;
   renderAvisosMediciones(cerrado);
 
@@ -1277,17 +1303,17 @@ function detectarAdvertenciasMediciones(){
     const m = mediciones.find(x=>x && x.pico===p.pico) || {inicial:null, final:null};
     if(m.inicial!=null && m.final!=null){
       if(m.final < m.inicial){
-        avisos.push({tipo:'error', texto:`<strong>Pico ${p.pico}</strong> (${p.producto}, Surtidor ${p.surtidor}): el Final (${m.final.toLocaleString('es-AR')}) es menor al Inicial (${m.inicial.toLocaleString('es-AR')}). El final nunca puede ser menor al inicial — a lo sumo igual, si no se vendió nada.`});
+        avisos.push({tipo:'error', texto:`<strong>Pico ${p.pico}</strong> (${etiquetaPico(p.pico)}, Surtidor ${p.surtidor}): el Final (${m.final.toLocaleString('es-AR')}) es menor al Inicial (${m.inicial.toLocaleString('es-AR')}). El final nunca puede ser menor al inicial — a lo sumo igual, si no se vendió nada.`});
       } else {
         const litros = m.final-m.inicial;
         if(litros > LITROS_SOSPECHOSOS){
-          avisos.push({tipo:'warning', texto:`<strong>Pico ${p.pico}</strong> (${p.producto}): ${litros.toLocaleString('es-AR')} L vendidos en el turno es un valor muy alto — revisá que no falte o sobre un dígito.`});
+          avisos.push({tipo:'warning', texto:`<strong>Pico ${p.pico}</strong> (${etiquetaPico(p.pico)}): ${litros.toLocaleString('es-AR')} L vendidos en el turno es un valor muy alto — revisá que no falte o sobre un dígito.`});
         }
       }
     }
     const prev = buscarFinalTurnoAnterior(p.pico);
     if(prev!=null && m.inicial!=null && m.inicial!==prev.valor){
-      avisos.push({tipo:'warning', texto:`<strong>Pico ${p.pico}</strong> (${p.producto}): la planilla ${pStr(prev.planilla)} cerró este pico en ${prev.valor.toLocaleString('es-AR')}, pero cargaste ${m.inicial.toLocaleString('es-AR')} como Inicial. Verificá la lectura del surtidor.`});
+      avisos.push({tipo:'warning', texto:`<strong>Pico ${p.pico}</strong> (${etiquetaPico(p.pico)}): la planilla ${pStr(prev.planilla)} cerró este pico en ${prev.valor.toLocaleString('es-AR')}, pero cargaste ${m.inicial.toLocaleString('es-AR')} como Inicial. Verificá la lectura del surtidor.`});
     }
   });
   return avisos;
@@ -1304,7 +1330,7 @@ function renderAvisosMediciones(cerrado){
 // Orden natural de tabulación: Inicial y Final de cada pico, en el mismo orden que se muestran en pantalla
 function ordenCeldasMedicion(){
   const arr=[];
-  PICOS.forEach(p=>{ arr.push('minp_'+p.pico+'_inicial'); arr.push('minp_'+p.pico+'_final'); });
+  picosEnOrdenPlanilla().forEach(p=>{ arr.push('minp_'+p.pico+'_inicial'); arr.push('minp_'+p.pico+'_final'); });
   return arr;
 }
 function avanzarSiguienteCelda(idActual){
@@ -1967,10 +1993,10 @@ function imprimirTurno(numPlanilla){
   if(!c || typeof c!=='object'){toast('Turno no encontrado','error');return;}
   // Saneo defensivo por si el documento en Firebase quedó incompleto
   c = {...c, pagos:(c.pagos&&typeof c.pagos==='object')?c.pagos:{}, cuentaCorriente:Array.isArray(c.cuentaCorriente)?c.cuentaCorriente:[], porProducto:Array.isArray(c.porProducto)?c.porProducto:[], mediciones:Array.isArray(c.mediciones)?c.mediciones:[], totalCombustibles:Number(c.totalCombustibles)||0, diferencia:Number(c.diferencia)||0};
-  const filasMediciones = PICOS.map(p=>{
+  const filasMediciones = picosEnOrdenPlanilla().map(p=>{
     const m = c.mediciones.find(x=>x && x.pico===p.pico) || {inicial:null, final:null};
     const litros = (m.final!=null && m.inicial!=null) ? Math.max(0,(m.final-m.inicial)) : 0;
-    return `<tr><td>${p.surtidor}</td><td>${p.cara}</td><td>Pico ${p.pico}</td><td>${p.producto}</td><td style="text-align:right">${m.inicial!=null?String(m.inicial).padStart(6,'0'):'—'}</td><td style="text-align:right">${m.final!=null?String(m.final).padStart(6,'0'):'—'}</td><td style="text-align:right">${litros.toLocaleString('es-AR',{maximumFractionDigits:1})}</td></tr>`;
+    return `<tr><td>${p.surtidor}</td><td>${p.cara}</td><td>Pico ${p.pico}</td><td>${etiquetaPico(p.pico)}</td><td style="text-align:right">${m.inicial!=null?String(m.inicial).padStart(6,'0'):'—'}</td><td style="text-align:right">${m.final!=null?String(m.final).padStart(6,'0'):'—'}</td><td style="text-align:right">${litros.toLocaleString('es-AR',{maximumFractionDigits:1})}</td></tr>`;
   }).join('');
   const preciosPdf = (c.precios && typeof c.precios==='object') ? c.precios : {};
   const filasProductos = c.porProducto.map(p=>`<tr><td>${p.producto}</td><td style="text-align:right">$${(preciosPdf[p.producto]||0).toLocaleString('es-AR')}</td><td style="text-align:right">${(p.litros||0).toLocaleString('es-AR',{maximumFractionDigits:1})}</td><td style="text-align:right">$${(p.importe||0).toLocaleString('es-AR',{maximumFractionDigits:0})}</td></tr>`).join('');
