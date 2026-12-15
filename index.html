@@ -1062,7 +1062,7 @@ function renderCuentaCorriente(cerrado){
     <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:flex-end;margin-bottom:12px">
       <div style="min-width:150px"><label>Fecha</label><input type="date" id="cc-fecha" value="${T.fk}"></div>
       <div style="flex:1;min-width:220px"><label>Cliente <span style="color:#A32D2D">*</span>${(()=>{const n=clientesConocidos().length;return n?` <span style="font-weight:400;color:#6b7280">(${n} conocido${n!==1?'s':''} — escribí para buscar)</span>`:'';})()}</label>
-        <input type="text" id="cc-cliente" list="cc-clientes-list" placeholder="NOMBRE DEL CLIENTE" style="text-transform:uppercase"
+        <input type="text" id="cc-cliente" list="cc-clientes-list" autocomplete="off" placeholder="NOMBRE DEL CLIENTE" style="text-transform:uppercase"
                value="${esc(ccClienteVal)}" autocomplete="off"
                oninput="this.value=this.value.toUpperCase(); onClienteCC()">
         <datalist id="cc-clientes-list">${clientesConocidos().map(c=>`<option value="${esc(c.nombre)}">${c.usos} carga${c.usos!==1?'s':''}</option>`).join('')}</datalist>
@@ -1193,7 +1193,7 @@ function renderOperador(){
       <label style="color:${color};font-weight:700;font-size:14px"><span class="producto-dot" style="background:${color}"></span>${p}</label>
       <div class="precio-input-wrap">
         <span class="peso-sign">$</span>
-        <input type="text" inputmode="numeric" class="${filled?'campo-cargado':'campo-vacio'}" id="precio_${slug(p)}"
+        <input type="text" inputmode="numeric" class="${filled?'campo-cargado':'campo-vacio'}" autocomplete="off" id="precio_${slug(p)}"
           placeholder="0.000" value="${filled?formatMiles(precios[p]):''}" ${disabled?'disabled':''}
           oninput="onPrecioInput(this)" onblur="onPrecioBlur('${p}',this)" onkeydown="if(event.key==='Enter'){event.preventDefault();this.blur();}">
       </div>
@@ -1236,8 +1236,8 @@ function renderOperador(){
     html+=`<tr class="${filaClass}">
       <td><strong>Pico ${p.pico}</strong></td>
       <td style="border-left:4px solid ${color}"><span class="producto-dot" style="background:${color}"></span><span style="color:${color};font-weight:600">${p.producto}</span></td>
-      <td><input class="medicion-input ${inicialClass}" type="text" inputmode="numeric" maxlength="6" id="minp_${p.pico}_inicial" placeholder="000000" value="${inactivo?'':(m.inicial!=null?String(m.inicial).padStart(6,'0'):'')}" ${disabledInput?'disabled':''} oninput="this.value=this.value.replace(/[^0-9]/g,'').slice(0,6)" onblur="actualizarMedicion('${m.id}','inicial',this)" onkeydown="if(event.key==='Enter'){event.preventDefault();const _id=this.id;this.blur();avanzarSiguienteCelda(_id);}"></td>
-      <td><input class="medicion-input ${finalClass}" type="text" inputmode="numeric" maxlength="6" id="minp_${p.pico}_final" placeholder="000000" value="${inactivo?'':(m.final!=null?String(m.final).padStart(6,'0'):'')}" ${disabledInput?'disabled':''} oninput="this.value=this.value.replace(/[^0-9]/g,'').slice(0,6)" onblur="actualizarMedicion('${m.id}','final',this)" onkeydown="if(event.key==='Enter'){event.preventDefault();const _id=this.id;this.blur();avanzarSiguienteCelda(_id);}"></td>
+      <td><input class="medicion-input ${inicialClass}" type="text" inputmode="numeric" maxlength="6" autocomplete="off" id="minp_${p.pico}_inicial" placeholder="000000" value="${inactivo?'':(m.inicial!=null?String(m.inicial).padStart(6,'0'):'')}" ${disabledInput?'disabled':''} oninput="this.value=this.value.replace(/[^0-9]/g,'').slice(0,6)" onblur="actualizarMedicion('${m.id}','inicial',this)" onkeydown="if(event.key==='Enter'){event.preventDefault();const _id=this.id;this.blur();avanzarSiguienteCelda(_id);}"></td>
+      <td><input class="medicion-input ${finalClass}" type="text" inputmode="numeric" maxlength="6" autocomplete="off" id="minp_${p.pico}_final" placeholder="000000" value="${inactivo?'':(m.final!=null?String(m.final).padStart(6,'0'):'')}" ${disabledInput?'disabled':''} oninput="this.value=this.value.replace(/[^0-9]/g,'').slice(0,6)" onblur="actualizarMedicion('${m.id}','final',this)" onkeydown="if(event.key==='Enter'){event.preventDefault();const _id=this.id;this.blur();avanzarSiguienteCelda(_id);}"></td>
       <td class="litros-badge">${inactivo?'—':litros.toLocaleString('es-AR',{maximumFractionDigits:1})}</td>
     </tr>`;
   });
@@ -1407,7 +1407,7 @@ function renderTotales(){
     return `<div class="cascada-fila resta">
       <span><span class="cascada-signo">−</span>${m.label}</span>
       <div class="precio-input-wrap"><span class="peso-sign">$</span>
-        <input type="text" inputmode="numeric" class="${filled?'campo-cargado':'campo-vacio'}" id="pago_${m.id}" placeholder="0"
+        <input type="text" inputmode="numeric" class="${filled?'campo-cargado':'campo-vacio'}" autocomplete="off" id="pago_${m.id}" placeholder="0"
           value="${filled?formatMiles(pagos[m.id]):''}" ${cerrado?'disabled':''}
           oninput="onMilesInput(this)" onblur="actualizarPago('${m.id}',this)" onkeydown="if(event.key==='Enter'){event.preventDefault();const _id=this.id;this.blur();avanzarSiguientePago(_id);}">
       </div>
@@ -1444,7 +1444,7 @@ function renderTotales(){
           return `<div>
             <label style="font-size:11px;font-weight:700;color:${cargado?'#27500A':(esObligatorio?'#A32D2D':(habilitado?'#6b7280':'#c3c9d1'))};display:block;margin-bottom:3px">Sobre ${i+1}${esObligatorio?' *':''}</label>
             <div class="precio-input-wrap"><span class="peso-sign">$</span>
-            <input type="text" inputmode="numeric" class="${cargado?'campo-cargado':'campo-vacio'}" id="pago_sobre_${i+1}" placeholder="0"
+            <input type="text" inputmode="numeric" class="${cargado?'campo-cargado':'campo-vacio'}" autocomplete="off" id="pago_sobre_${i+1}" placeholder="0"
               style="text-align:right;${esObligatorio&&!cargado?'border-color:#A32D2D':''}${!habilitado?'opacity:.45':''}"
               value="${cargado?formatMiles(s):''}" ${(cerrado||!habilitado)?'disabled':''}
               oninput="onMilesInput(this)" onblur="actualizarSobre(${i},this)" onkeydown="if(event.key==='Enter'){event.preventDefault();const _id=this.id;this.blur();avanzarSiguientePago(_id);}"></div>
@@ -1459,7 +1459,7 @@ function renderTotales(){
         <div style="font-size:12px;font-weight:800;margin-bottom:6px;color:${pagos.ventaNochero!=null?'#27500A':'#A32D2D'}"><span class="cascada-signo">−</span>VENTA NOCHERO ${pagos.ventaNochero!=null?'✓ informada':'⚠ SIN INFORMAR — obligatoria (cargá 0 si no hubo)'}</div>
         <div class="precio-input-wrap" style="max-width:180px;margin:0 auto">
           <span class="peso-sign">$</span>
-          <input type="text" inputmode="numeric" class="${pagos.ventaNochero!=null?'campo-cargado':'campo-vacio'}" id="pago_ventaNochero" placeholder="0"
+          <input type="text" inputmode="numeric" class="${pagos.ventaNochero!=null?'campo-cargado':'campo-vacio'}" autocomplete="off" id="pago_ventaNochero" placeholder="0"
             style="text-align:center;padding-left:26px;${pagos.ventaNochero==null?'border-color:#A32D2D':''}"
             value="${pagos.ventaNochero!=null?formatMiles(pagos.ventaNochero):''}" ${cerrado?'disabled':''}
             oninput="onMilesInput(this)" onblur="actualizarPago('ventaNochero',this)" onkeydown="if(event.key==='Enter'){event.preventDefault();this.blur();}">
@@ -1768,8 +1768,8 @@ async function renderAdmContent(){
       <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:flex-end">
         <div><label style="font-size:11px;color:#6b7280;display:block">Fecha</label><input type="date" id="cb-fecha" value="${T.fk}" min="2026-07-10" max="${T.fk}" style="width:auto;margin:0;padding:6px 8px;font-size:13px"></div>
         <div><label style="font-size:11px;color:#6b7280;display:block">Cliente</label><select id="cb-cliente" style="width:auto;margin:0;padding:6px 8px;font-size:13px">${clientesTodos.map(c=>`<option>${esc(c)}</option>`).join('')}</select></div>
-        <div><label style="font-size:11px;color:#6b7280;display:block">Importe ($)</label><div class="precio-input-wrap" style="max-width:150px"><span class="peso-sign">$</span><input type="text" inputmode="numeric" id="cb-importe" placeholder="0" style="text-align:right" oninput="onMilesInput(this)" onblur="if(this.value)this.value=formatMiles(parseInt(this.value.replace(/[^0-9]/g,''),10))" onkeydown="if(event.key==='Enter'){event.preventDefault();registrarCobranza();}"></div></div>
-        <div style="flex:1;min-width:140px"><label style="font-size:11px;color:#6b7280;display:block">Nota (opcional)</label><input type="text" id="cb-nota" placeholder="ej. transferencia, recibo N°..." style="margin:0;padding:6px 8px;font-size:13px"></div>
+        <div><label style="font-size:11px;color:#6b7280;display:block">Importe ($)</label><div class="precio-input-wrap" style="max-width:150px"><span class="peso-sign">$</span><input type="text" inputmode="numeric" autocomplete="off" id="cb-importe" placeholder="0" style="text-align:right" oninput="onMilesInput(this)" onblur="if(this.value)this.value=formatMiles(parseInt(this.value.replace(/[^0-9]/g,''),10))" onkeydown="if(event.key==='Enter'){event.preventDefault();registrarCobranza();}"></div></div>
+        <div style="flex:1;min-width:140px"><label style="font-size:11px;color:#6b7280;display:block">Nota (opcional)</label><input type="text" autocomplete="off" id="cb-nota" placeholder="ej. transferencia, recibo N°..." style="margin:0;padding:6px 8px;font-size:13px"></div>
         <button class="btn btn-green" onclick="registrarCobranza()"><i class="ti ti-check"></i> Registrar</button>
       </div>
     </div>
@@ -1864,9 +1864,9 @@ function nuevoUsuarioModal(){
         <h2><i class="ti ti-user-plus"></i> Agregar usuario</h2>
         <p style="font-size:13px;color:#6b7280;margin-bottom:1rem">Se va a poder usar en esta app y en Stock Nochero.</p>
         <label style="font-size:12px;font-weight:600;color:#374151">Nombre</label>
-        <input type="text" id="nu-nombre" placeholder="Ej: Bruno" style="margin-bottom:10px" oninput="sugerirIdUsuario()">
+        <input type="text" autocomplete="off" id="nu-nombre" placeholder="Ej: Bruno" style="margin-bottom:10px" oninput="sugerirIdUsuario()">
         <label style="font-size:12px;font-weight:600;color:#374151">Usuario (para iniciar sesión)</label>
-        <input type="text" id="nu-id" placeholder="ej: bruno" style="margin-bottom:10px" oninput="this.value=this.value.toLowerCase().replace(/[^a-z0-9]/g,'')">
+        <input type="text" autocomplete="off" id="nu-id" placeholder="ej: bruno" style="margin-bottom:10px" oninput="this.value=this.value.toLowerCase().replace(/[^a-z0-9]/g,'')">
         <label style="font-size:12px;font-weight:600;color:#374151">Cargo</label>
         <select id="nu-cargo" style="margin-bottom:10px">
           <option value="Refuerzo">Refuerzo (puede hacer turnos seguidos)</option>
@@ -1874,7 +1874,7 @@ function nuevoUsuarioModal(){
           <option value="Administrador">Administrador (acceso al panel)</option>
         </select>
         <label style="font-size:12px;font-weight:600;color:#374151">Contraseña</label>
-        <input type="text" id="nu-pass" placeholder="mínimo 3 caracteres" style="margin-bottom:4px" onkeydown="if(event.key==='Enter')guardarUsuarioNuevo()">
+        <input type="text" autocomplete="off" id="nu-pass" placeholder="mínimo 3 caracteres" style="margin-bottom:4px" onkeydown="if(event.key==='Enter')guardarUsuarioNuevo()">
         <div id="nu-msg" style="font-size:12.5px;color:#A32D2D;font-weight:600;min-height:18px"></div>
         <div class="modal-btns">
           <button class="btn" onclick="document.getElementById('modal').innerHTML=''">Cancelar</button>
@@ -1939,7 +1939,7 @@ async function editarPass(uid, nombre){
       <div class="modal">
         <h2><i class="ti ti-key"></i> Cambiar contraseña</h2>
         <p>Usuario: <strong>${nombre}</strong> · se actualiza también en Stock Nochero</p>
-        <input type="text" id="inp-new-pass" value="${actual}" style="margin-bottom:1rem" onkeydown="if(event.key==='Enter')guardarPass('${uid}')">
+        <input type="text" autocomplete="off" id="inp-new-pass" value="${actual}" style="margin-bottom:1rem" onkeydown="if(event.key==='Enter')guardarPass('${uid}')">
         <div class="modal-btns">
           <button class="btn" onclick="document.getElementById('modal').innerHTML=''">Cancelar</button>
           <button class="btn btn-primary" onclick="guardarPass('${uid}')">Guardar</button>
