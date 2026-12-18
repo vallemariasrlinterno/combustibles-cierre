@@ -253,7 +253,10 @@ async function fbLoad(docName, base){
 // CONFIGURACIÓN — mismo algoritmo de planilla que Stock Nochero
 // ═══════════════════════════════════════════════════
 const START_YEAR=2026, START_MONTH=5, START_DAY=13; // jun=5 (0-indexed)
-const START_TI=1; // tarde
+// El 13/6/2026 (FK_INICIO) la numeración arranca en el turno MAÑANA: así lo cuenta la
+// planilla de papel y así lo cuenta Stock Nochero. Antes acá decía 1 (tarde), y por eso
+// Combustibles numeraba un turno menos que el papel en todas las fechas.
+const START_TI=0; // mañana
 const P0=19186;
 const FK_INICIO='2026-06-13';
 const TURNOS=['mañana','tarde','noche'];
