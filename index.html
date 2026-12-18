@@ -337,16 +337,18 @@ function nombreProducto(p){ return NOMBRES_PRODUCTO[p] || p || ''; }
 // Orden y agrupamiento de la PLANILLA DE PAPEL, para que cargar sea copiar fila por fila.
 // 'etiqueta' es como figura en el papel; 'producto' es el que usan los cálculos:
 // Super y Super C son el MISMO combustible y suman juntos en los totales.
-// 'tanque' separa a Super de Super C: es el MISMO combustible al MISMO precio, pero
-// cada uno sale de su propio tanque y tiene su manguera en cada cara del surtidor 1.
-// Esa es la única diferencia que el empleado necesita ver, y va acá (no en los precios).
+// 'tanque' es el número que le da la TELEMEDICIÓN (WTC), para que el número que se ve acá
+// sea el mismo que en la consola de tanques y en la planilla Volúmenes.
+// Super S y Super C son el MISMO combustible al MISMO precio: son dos tanques (T6 y T4),
+// cada uno con su manguera en cada cara del surtidor 1. Esa es la única diferencia que el
+// empleado necesita ver al cargar, y por eso va acá y no en los precios.
 const GRUPOS_PLANILLA = [
-  {etiqueta:'Super',            producto:'Nafta Super',    picos:[1,4],         tanque:'Tanque 1'},
-  {etiqueta:'V Power Nafta',    producto:'V-Power Nafta',  picos:[3,6]},
-  {etiqueta:'Super C',          producto:'Nafta Super',    picos:[2,5],         tanque:'Tanque 2', marca:'C'},
-  {etiqueta:'V Power Diesel',   producto:'V-Power Diesel', picos:[7,10,11,14]},
-  {etiqueta:'Evolux (Gas Oil)', producto:'Evolux',         picos:[8,9,12,13]},
-  {etiqueta:'Kerosene',         producto:'Kerosene',       picos:[15,16]},
+  {etiqueta:'Super S',          producto:'Nafta Super',    picos:[1,4],         tanque:'T6', marca:'S'},
+  {etiqueta:'V Power Nafta',    producto:'V-Power Nafta',  picos:[3,6],         tanque:'T5'},
+  {etiqueta:'Super C',          producto:'Nafta Super',    picos:[2,5],         tanque:'T4', marca:'C'},
+  {etiqueta:'V Power Diesel',   producto:'V-Power Diesel', picos:[7,10,11,14],  tanque:'T3'},
+  {etiqueta:'Evolux (Gas Oil)', producto:'Evolux',         picos:[8,9,12,13],   tanque:'T2'},
+  {etiqueta:'Kerosene',         producto:'Kerosene',       picos:[15,16],       tanque:'T1'},
 ];
 // Cómo se llama cada pico en la planilla de papel (Super C se distingue de Super,
 // aunque para los totales sean el mismo combustible).
@@ -1302,8 +1304,9 @@ function renderOperador(){
     const marcaTitulo = g.marca
       ? `<span style="width:24px;height:24px;border-radius:7px;background:${color};color:#fff;font-size:14px;font-weight:800;display:inline-flex;align-items:center;justify-content:center;flex-shrink:0">${g.marca}</span>`
       : `<span class="producto-dot" style="background:${color};width:13px;height:13px"></span>`;
+    // El número de tanque es el de la telemedición, así los dos sistemas se leen juntos
     const badgeTanque = g.tanque
-      ? `<span class="badge" style="background:#fff;color:${color};border:1px solid ${color}33;font-weight:700">${g.tanque}</span>`
+      ? `<span class="badge" style="background:#fff;color:${color};border:1px solid ${color}33;font-weight:700" title="Tanque ${g.tanque} en la telemedición">${g.tanque}</span>`
       : '';
     html+=`<div class="surtidor-group"><div class="surtidor-title" style="${estiloTitulo}">${marcaTitulo} ${g.etiqueta}${badgeTanque}${badgeKerosene}</div><div class="table-wrap"><table>
       <thead><tr><th>Pico</th><th>Ubicación</th><th>Inicial</th><th>Final</th><th>Litros</th></tr></thead><tbody>`;
