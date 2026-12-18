@@ -196,6 +196,7 @@ async function fbLoad(docName, base){
     <div class="card">
       <div class="section-title"><i class="ti ti-currency-dollar"></i> Precio por litro</div>
       <div class="precio-row" id="precios-wrap"></div>
+      <div id="precio-kerosene-wrap" style="margin-top:14px;padding-top:12px;border-top:1px solid #f3f4f6"></div>
       <div id="avisos-precios-wrap"></div>
       <div style="text-align:right"><button class="btn btn-sm btn-primary" onclick="guardarPrecios()"><i class="ti ti-device-floppy"></i> Guardar precios</button></div>
     </div>
@@ -336,10 +337,13 @@ function nombreProducto(p){ return NOMBRES_PRODUCTO[p] || p || ''; }
 // Orden y agrupamiento de la PLANILLA DE PAPEL, para que cargar sea copiar fila por fila.
 // 'etiqueta' es como figura en el papel; 'producto' es el que usan los cálculos:
 // Super y Super C son el MISMO combustible y suman juntos en los totales.
+// 'tanque' separa a Super de Super C: es el MISMO combustible al MISMO precio, pero
+// cada uno sale de su propio tanque y tiene su manguera en cada cara del surtidor 1.
+// Esa es la única diferencia que el empleado necesita ver, y va acá (no en los precios).
 const GRUPOS_PLANILLA = [
-  {etiqueta:'Super',            producto:'Nafta Super',    picos:[1,4]},
+  {etiqueta:'Super',            producto:'Nafta Super',    picos:[1,4],         tanque:'Tanque 1'},
   {etiqueta:'V Power Nafta',    producto:'V-Power Nafta',  picos:[3,6]},
-  {etiqueta:'Super C',          producto:'Nafta Super',    picos:[2,5]},
+  {etiqueta:'Super C',          producto:'Nafta Super',    picos:[2,5],         tanque:'Tanque 2', marca:'C'},
   {etiqueta:'V Power Diesel',   producto:'V-Power Diesel', picos:[7,10,11,14]},
   {etiqueta:'Evolux (Gas Oil)', producto:'Evolux',         picos:[8,9,12,13]},
   {etiqueta:'Kerosene',         producto:'Kerosene',       picos:[15,16]},
@@ -363,18 +367,22 @@ function picosEnOrdenPlanilla(){
   PICOS.forEach(p=>{ if(!out.includes(p)) out.push(p); });
   return out;
 }
+// Los cuatro colores se leen bien sobre blanco (4,5:1 o más), que es lo que hace falta
+// para que un título de 14px se distinga en la pantalla de la playa con luz de día.
+// El celeste y el verde de antes (#0EA5E9 y #16A34A) quedaban en 2,8 y 3,3.
 const PRODUCT_COLORS = {
   // por identificador interno
   'Nafta Super': '#DC2626',
-  'V-Power Nafta': '#16A34A',
-  'V-Power Diesel': '#0EA5E9',
+  'V-Power Nafta': '#15803D',
+  'V-Power Diesel': '#0A7CB5',
   'Evolux': '#1a1a1a',
-  'Kerosene': '#9ca3af',
+  'Kerosene': '#6b7280',
   // por nombre visible, para cuando el color se busca con la etiqueta
   'Super': '#DC2626',
   'Super C': '#DC2626',
-  'V Power Nafta': '#16A34A',
-  'V Power Diesel': '#0EA5E9',
+  'Nafta Super C': '#DC2626',
+  'V Power Nafta': '#15803D',
+  'V Power Diesel': '#0A7CB5',
   'Evolux (Gas Oil)': '#1a1a1a',
 };
 const MEDIOS_PAGO = [
@@ -1238,22 +1246,43 @@ function renderOperador(){
     (ventanaCambio() && !esAdmin ? ` <button class="btn btn-sm" style="margin-left:8px;color:#185FA5;border-color:#185FA5" onclick="reabrirSelector()"><i class="ti ti-arrows-exchange"></i> Cambiar turno</button>` : '');
 
   // Precios — formateados con $ y separador de miles, color por producto, Kerosene bloqueado
-  document.getElementById('precios-wrap').innerHTML = PRODUCTOS.map(p=>{
+  // Los cuatro combustibles que se venden todos los días van en una fila pareja: un
+  // título de una sola línea cada uno, para que las cajas queden alineadas. El kerosene
+  // casi nunca se usa, así que va al pie, marcado con un badge como el "Sin stock" del
+  // Nochero: se ve que existe, pero no compite con los que sí se cargan.
+  const cajaPrecio = (p)=>{
     const color = PRODUCT_COLORS[p]||'#6b7280';
     const filled = precios[p] && precios[p]>0;
-    const esKerosene = p==='Kerosene';
-    const disabled = cerrado || (esKerosene && !kerosenoActivo);
     return `<div class="precio-box">
-      <label style="color:${color};font-weight:700;font-size:14px"><span class="producto-dot" style="background:${color}"></span>${nombreProducto(p)}${p==='Nafta Super'?' <span style="font-weight:500;font-size:11px;color:#6b7280">y Super C — mismo precio</span>':''}</label>
+      <label style="color:${color};font-weight:700;font-size:14px"><span class="producto-dot" style="background:${color}"></span>${nombreProducto(p)}</label>
       <div class="precio-input-wrap">
         <span class="peso-sign">$</span>
         <input type="text" inputmode="numeric" class="${filled?'campo-cargado':'campo-vacio'}" autocomplete="off" id="precio_${slug(p)}"
-          placeholder="0.000" value="${filled?formatMiles(precios[p]):''}" ${disabled?'disabled':''}
+          placeholder="0.000" value="${filled?formatMiles(precios[p]):''}" ${cerrado?'disabled':''}
           oninput="onPrecioInput(this)" onblur="onPrecioBlur('${p}',this)" onkeydown="if(event.key==='Enter'){event.preventDefault();this.blur();}">
       </div>
-      ${esKerosene && !cerrado ? `<button class="btn btn-sm" style="margin-top:6px;width:100%;${kerosenoActivo?'background:#EAF3DE;border-color:#3B6D11;color:#27500A':'background:#FCEBEB;border-color:#A32D2D;color:#A32D2D'}" onclick="toggleKeroseno()"><i class="ti ti-${kerosenoActivo?'toggle-right':'toggle-left'}"></i> Kerosene ${kerosenoActivo?'ACTIVO — tocá para desactivar':'inactivo — tocá para activar'}</button>` : ''}
     </div>`;
-  }).join('');
+  };
+  document.getElementById('precios-wrap').innerHTML =
+    PRODUCTOS.filter(p=>p!=='Kerosene').map(cajaPrecio).join('');
+
+  // Kerosene, al pie
+  const kEl = document.getElementById('precio-kerosene-wrap');
+  if(kEl){
+    const kFilled = precios['Kerosene'] && precios['Kerosene']>0;
+    kEl.innerHTML = `<div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+      <span class="producto-dot" style="background:${PRODUCT_COLORS['Kerosene']}"></span>
+      <span style="font-size:13.5px;font-weight:600;color:#4b5563">Kerosene</span>
+      <span class="badge ${kerosenoActivo?'badge-ok':'badge-out'}">${kerosenoActivo?'Activo':'No se vende'}</span>
+      ${kerosenoActivo ? `<div class="precio-input-wrap" style="width:150px">
+        <span class="peso-sign">$</span>
+        <input type="text" inputmode="numeric" class="${kFilled?'campo-cargado':'campo-vacio'}" autocomplete="off" id="precio_kerosene"
+          placeholder="0.000" value="${kFilled?formatMiles(precios['Kerosene']):''}" ${cerrado?'disabled':''}
+          oninput="onPrecioInput(this)" onblur="onPrecioBlur('Kerosene',this)" onkeydown="if(event.key==='Enter'){event.preventDefault();this.blur();}">
+      </div>` : ''}
+      ${!cerrado ? `<button class="btn btn-sm" onclick="toggleKeroseno()"><i class="ti ti-${kerosenoActivo?'toggle-right':'toggle-left'}"></i> ${kerosenoActivo?'Desactivar':'Activar'}</button>` : ''}
+    </div>`;
+  }
   renderAvisosPrecios();
 
   // Mediciones agrupadas por producto, en el MISMO orden que la planilla de papel,
@@ -1269,7 +1298,14 @@ function renderOperador(){
       ? (kerosenoActivo ? 'background:#EAF3DE;color:#27500A;border-bottom-color:#3B6D11'
                         : 'background:#FCEBEB;color:#A32D2D;border-bottom-color:#A32D2D')
       : `background:#F7F8FA;color:${color};border-bottom-color:${color}`;
-    html+=`<div class="surtidor-group"><div class="surtidor-title" style="${estiloTitulo}"><span class="producto-dot" style="background:${color};width:13px;height:13px"></span> ${g.etiqueta}${badgeKerosene}</div><div class="table-wrap"><table>
+    // Super C lleva una C en el título y otra en cada pico: es lo que lo separa de Super
+    const marcaTitulo = g.marca
+      ? `<span style="width:24px;height:24px;border-radius:7px;background:${color};color:#fff;font-size:14px;font-weight:800;display:inline-flex;align-items:center;justify-content:center;flex-shrink:0">${g.marca}</span>`
+      : `<span class="producto-dot" style="background:${color};width:13px;height:13px"></span>`;
+    const badgeTanque = g.tanque
+      ? `<span class="badge" style="background:#fff;color:${color};border:1px solid ${color}33;font-weight:700">${g.tanque}</span>`
+      : '';
+    html+=`<div class="surtidor-group"><div class="surtidor-title" style="${estiloTitulo}">${marcaTitulo} ${g.etiqueta}${badgeTanque}${badgeKerosene}</div><div class="table-wrap"><table>
       <thead><tr><th>Pico</th><th>Ubicación</th><th>Inicial</th><th>Final</th><th>Litros</th></tr></thead><tbody>`;
     g.picos.forEach((numPico, i)=>{
       const p = PICOS.find(x=>x.pico===numPico);
@@ -1283,7 +1319,7 @@ function renderOperador(){
       const finalClass = hayError ? 'campo-error' : (m.final!=null?'campo-cargado':'campo-vacio');
       const disabledInput = cerrado || inactivo;
       html+=`<tr class="${filaClass}">
-        <td style="border-left:4px solid ${color}"><strong>Pico ${p.pico}</strong></td>
+        <td style="border-left:4px solid ${color}"><strong>Pico ${p.pico}</strong>${g.marca?` <span style="display:inline-block;background:${color};color:#fff;font-size:10.5px;font-weight:800;padding:1px 6px;border-radius:5px;margin-left:3px">${g.marca}</span>`:''}</td>
         <td style="font-size:12.5px;color:#6b7280;white-space:nowrap">Surtidor ${p.surtidor} · Cara ${p.cara}</td>
         <td><input class="medicion-input ${inicialClass}" type="text" inputmode="numeric" maxlength="6" autocomplete="off" id="minp_${p.pico}_inicial" placeholder="000000" value="${inactivo?'':(m.inicial!=null?String(m.inicial).padStart(6,'0'):'')}" ${disabledInput?'disabled':''} oninput="this.value=this.value.replace(/[^0-9]/g,'').slice(0,6)" onblur="actualizarMedicion('${m.id}','inicial',this)" onkeydown="if(event.key==='Enter'){event.preventDefault();const _id=this.id;this.blur();avanzarSiguienteCelda(_id);}"></td>
         <td><input class="medicion-input ${finalClass}" type="text" inputmode="numeric" maxlength="6" autocomplete="off" id="minp_${p.pico}_final" placeholder="000000" value="${inactivo?'':(m.final!=null?String(m.final).padStart(6,'0'):'')}" ${disabledInput?'disabled':''} oninput="this.value=this.value.replace(/[^0-9]/g,'').slice(0,6)" onblur="actualizarMedicion('${m.id}','final',this)" onkeydown="if(event.key==='Enter'){event.preventDefault();const _id=this.id;this.blur();avanzarSiguienteCelda(_id);}"></td>
