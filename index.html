@@ -328,6 +328,9 @@ const NOMBRES_PRODUCTO = {
   'V-Power Diesel': 'V Power Diesel',
   'Evolux':         'Evolux (Gas Oil)',
   'Kerosene':       'Kerosene',
+  // Turnos viejos: 'Nafta Super C' era un producto aparte. Quedó guardado así en los
+  // turnos de julio, y en los reportes tiene que verse igual que ahora.
+  'Nafta Super C':  'Super C',
 };
 function nombreProducto(p){ return NOMBRES_PRODUCTO[p] || p || ''; }
 // Orden y agrupamiento de la PLANILLA DE PAPEL, para que cargar sea copiar fila por fila.
@@ -1112,8 +1115,8 @@ function renderCuentaCorriente(cerrado){
     <!-- PASO 1: fecha y cliente -->
     <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:flex-end;margin-bottom:12px">
       <div style="min-width:150px"><label>Fecha</label><input type="date" id="cc-fecha" value="${T.fk}"></div>
-      <div style="flex:1;min-width:220px"><label>Cliente <span style="color:#A32D2D">*</span>${(()=>{const n=clientesConocidos().length;return n?` <span style="font-weight:400;color:#6b7280">(${n} conocido${n!==1?'s':''} — escribí para buscar)</span>`:'';})()}</label>
-        <input type="text" id="cc-cliente" list="cc-clientes-list" autocomplete="off" placeholder="NOMBRE DEL CLIENTE" style="text-transform:uppercase"
+      <div style="flex:1;min-width:220px"><label>Cliente <span style="color:#A32D2D">*</span> <span style="font-weight:400;color:#6b7280">— apellido y después nombre</span>${(()=>{const n=clientesConocidos().length;return n?` <span style="font-weight:400;color:#6b7280">· ${n} conocido${n!==1?'s':''}, escribí para buscar</span>`:'';})()}</label>
+        <input type="text" id="cc-cliente" list="cc-clientes-list" autocomplete="off" placeholder="APELLIDO Y NOMBRE" title="Para personas: primero el apellido y después el nombre (BREHM VITO, no VITO BREHM). Así todos lo escriben igual y la deuda no queda partida en dos." style="text-transform:uppercase"
                value="${esc(ccClienteVal)}" autocomplete="off"
                oninput="this.value=this.value.toUpperCase(); onClienteCC()">
         <datalist id="cc-clientes-list">${clientesConocidos().map(c=>`<option value="${esc(c.nombre)}">${c.usos} carga${c.usos!==1?'s':''}</option>`).join('')}</datalist>
@@ -1340,12 +1343,45 @@ function detectarAdvertenciasMediciones(){
   return avisos;
 }
 
+// Cuando varios picos dan negativo a la vez, lo que pasó es que cargaron el Final donde
+// va el Inicial. Pasó de verdad en la planilla del 14/12 a la mañana: los 14 picos
+// negativos, el turno no se pudo cerrar y quedó abandonado con toda la plata cargada.
+function picosInvertidos(){
+  return PICOS.filter(p=>{
+    if(p.producto==='Kerosene' && !kerosenoActivo) return false;
+    const m = mediciones.find(x=>x && x.pico===p.pico);
+    return m && m.inicial!=null && m.final!=null && m.final < m.inicial;
+  }).map(p=>p.pico);
+}
+function darVueltaLecturas(){
+  const picos = picosInvertidos();
+  if(!picos.length) return;
+  picos.forEach(n=>{
+    const m = mediciones.find(x=>x && x.pico===n);
+    if(!m) return;
+    const tmp = m.inicial; m.inicial = m.final; m.final = tmp;
+  });
+  guardarDraft();
+  renderOperador();
+  toast(`Di vuelta el Inicial y el Final de ${picos.length} pico${picos.length>1?'s':''} — revisá que ahora den bien`, 'success');
+}
 function renderAvisosMediciones(cerrado){
   const el = document.getElementById('avisos-mediciones-wrap');
   if(!el) return;
   if(cerrado){ el.innerHTML=''; return; }
   const avisos = detectarAdvertenciasMediciones();
-  el.innerHTML = avisos.map(a=>`<div class="aviso-box aviso-${a.tipo}"><i class="ti ti-${a.tipo==='error'?'alert-circle':'alert-triangle'}"></i><span>${a.texto}</span></div>`).join('');
+  let html = avisos.map(a=>`<div class="aviso-box aviso-${a.tipo}"><i class="ti ti-${a.tipo==='error'?'alert-circle':'alert-triangle'}"></i><span>${a.texto}</span></div>`).join('');
+  const inv = picosInvertidos();
+  if(inv.length >= 2){
+    html = `<div class="aviso-box aviso-error" style="flex-direction:column;align-items:flex-start;gap:10px">
+      <div style="display:flex;gap:8px;align-items:flex-start"><i class="ti ti-arrows-exchange"></i>
+        <span><strong>Parece que cargaste el Inicial y el Final al revés</strong> en ${inv.length} picos (${inv.join(', ')}).
+        En todos, el Final quedó más bajo que el Inicial. La lectura de apertura va en Inicial y la de cierre en Final.</span></div>
+      <button class="btn btn-sm" style="background:#A32D2D;color:#fff" onclick="darVueltaLecturas()">
+        <i class="ti ti-arrows-exchange"></i> Dar vuelta los ${inv.length} picos</button>
+    </div>` + html;
+  }
+  el.innerHTML = html;
 }
 
 // Orden natural de tabulación: Inicial y Final de cada pico, en el mismo orden que se muestran en pantalla
