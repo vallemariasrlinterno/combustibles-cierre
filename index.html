@@ -123,14 +123,23 @@ const FB_API_KEY = 'AIzaSyBnuu5MZYI_E8qKWGjgEpjX638lzYK_nMY';
 const FB_BASE = `https://firestore.googleapis.com/v1/projects/${FB_PROJECT}/databases/(default)/documents/combustible`;
 const FB_BASE_NOCHERO = `https://firestore.googleapis.com/v1/projects/${FB_PROJECT}/databases/(default)/documents/nochero`;
 
+// Devuelve {ok:true} o {ok:false, error}. Quien llame TIENE que mirarlo cuando lo que
+// guarda es plata: si esto falla en silencio, el empleado ve "turno cerrado" y el cierre
+// no quedó en ningún lado.
 async function fbSave(docName, data, base){
   base = base || FB_BASE;
   try{
     const url = `${base}/${docName}?key=${FB_API_KEY}&updateMask.fieldPaths=data&updateMask.fieldPaths=updatedAt`;
     const body = { fields: { data: { stringValue: JSON.stringify(data) }, updatedAt: { integerValue: String(Date.now()) } } };
     const res = await fetch(url, { method:'PATCH', headers:{'Content-Type':'application/json'}, body: JSON.stringify(body) });
-    if(!res.ok) console.warn('fbSave error:', await res.json());
-  } catch(e){ console.warn('fbSave error:', e); }
+    if(!res.ok){
+      let detalle='';
+      try{ const j=await res.json(); detalle=(j && j.error && j.error.message) || ('HTTP '+res.status); }catch(e){ detalle='HTTP '+res.status; }
+      console.warn('fbSave error:', docName, detalle);
+      return {ok:false, error:detalle};
+    }
+    return {ok:true};
+  } catch(e){ console.warn('fbSave error:', docName, e); return {ok:false, error:String((e&&e.message)||e)}; }
 }
 async function fbLoad(docName, base){
   base = base || FB_BASE;
@@ -440,6 +449,7 @@ function diffDiasFk(fk1, fk2){
   return Math.round((d2-d1)/86400000);
 }
 function planillaNum(diffDays, ti){
+  if(diffDays<0) return null; // antes del arranque no hay planilla
   if(diffDays===0){ if(ti<START_TI) return null; return P0+(ti-START_TI); }
   const turnosDia0=3-START_TI;
   return P0+turnosDia0+(diffDays-1)*3+ti;
@@ -654,7 +664,9 @@ async function cargarEstadoTurno(){
     fbLoad('turnosCerrados'), fbLoad('draftActual'), fbLoad('precios'), fbLoad('kerosenoEstado')
   ]);
   turnosCerrados = cerrados || {};
-  if(preciosGuardados) precios = preciosGuardados;
+  // Nos quedamos SOLO con los combustibles vigentes: un producto que dejó de existir
+  // (el viejo "Nafta Super C", por ejemplo) no se arrastra más de turno en turno.
+  if(preciosGuardados){ precios = {}; PRODUCTOS.forEach(p=>precios[p]=Number(preciosGuardados[p])||0); }
   else PRODUCTOS.forEach(p=>precios[p]=precios[p]||0);
   kerosenoActivo = !!(kerosenoEstado && kerosenoEstado.activo);
 
@@ -777,7 +789,7 @@ function detectarAdvertenciasPrecios(){
     if(prev && Math.abs(actual-prev.valor) > DIFERENCIA_PRECIO_SOSPECHOSA){
       const diff = actual-prev.valor;
       const signo = diff>0?'+':'';
-      avisos.push(`<strong>${p}</strong>: pasó de $${prev.valor.toLocaleString('es-AR')} (planilla ${pStr(prev.planilla)}) a $${actual.toLocaleString('es-AR')} (${signo}${diff.toLocaleString('es-AR')}). Revisá que no sea un error de tipeo — si es un aumento real, podés ignorar este aviso.`);
+      avisos.push(`<strong>${nombreProducto(p)}</strong>: pasó de $${prev.valor.toLocaleString('es-AR')} (planilla ${pStr(prev.planilla)}) a $${actual.toLocaleString('es-AR')} (${signo}${diff.toLocaleString('es-AR')}). Revisá que no sea un error de tipeo — si es un aumento real, podés ignorar este aviso.`);
     }
   });
   return avisos;
@@ -1442,7 +1454,8 @@ function avanzarSiguienteCelda(idActual){
 function actualizarMedicion(id, campo, el){
   const raw = el.value.replace(/[^0-9]/g,'');
   const n = raw!=='' ? parseInt(raw,10) : null;
-  if(n!=null) el.value = String(n).padStart(6,'0');
+  // El campo tiene que mostrar lo que vale: si no quedó ningún número, se vacía
+  el.value = (n!=null) ? String(n).padStart(6,'0') : '';
   const m = mediciones.find(x=>x && x.id===id);
   if(!m) return; // el pico no existe en el array (dato inconsistente): no hacer nada
   m[campo] = n;
@@ -1621,7 +1634,7 @@ function validarCierre(){
   if(pagos.ventaNochero==null) errores.push(`Falta informar la <strong>VENTA NOCHERO</strong> — es obligatoria, cargá <strong>0</strong> si no hubo venta`);
   PRODUCTOS.forEach(p=>{
     if(p==='Kerosene' && !kerosenoActivo) return; // excepción: inactivo, no se comercializa
-    if(!precios[p] || precios[p]<=0) errores.push(`Falta el precio de <strong>${p}</strong>`);
+    if(!precios[p] || precios[p]<=0) errores.push(`Falta el precio de <strong>${nombreProducto(p)}</strong>`);
   });
   PICOS.forEach(p=>{
     if(p.producto==='Kerosene' && !kerosenoActivo) return; // excepción: inactivo
@@ -1686,7 +1699,25 @@ async function cerrarTurno(){
     planilla:T.num, fecha:T.fecha, fk:T.fk, turno:T.nombre, cerradoPor:currentUser.name, hora:ahoraAR().hhmm,
     mediciones, precios: {...precios}, pagos: {...pagos}, cuentaCorriente: [...cuentaCorriente], porProducto, totalCombustibles, totalPagos, diferencia
   };
-  await fbSave('turnosCerrados', cerrados);
+  const guardado = await fbSave('turnosCerrados', cerrados);
+  if(!guardado.ok){
+    // No se guardó: el borrador NO se toca, así no se pierde nada de lo cargado.
+    document.getElementById('modal').innerHTML = `
+      <div class="modal-overlay"><div class="modal" style="max-width:520px">
+        <h2 style="color:#A32D2D"><i class="ti ti-alert-triangle"></i> El turno NO se pudo guardar</h2>
+        <div class="aviso-box aviso-error" style="margin-bottom:1rem">
+          <span>Todo lo que cargaste sigue guardado como borrador: no perdiste nada. Pero el cierre
+          <strong>no quedó informado</strong>. Probá de nuevo en un minuto; si vuelve a fallar, avisale a Franco
+          y cerralo en papel por ahora.</span>
+        </div>
+        <div style="font-size:12px;color:#6b7280;margin-bottom:1rem">Detalle técnico: ${esc(guardado.error||'sin detalle')}</div>
+        <div style="display:flex;gap:8px;justify-content:flex-end">
+          <button class="btn" onclick="document.getElementById('modal').innerHTML=''">Cerrar</button>
+          <button class="btn btn-primary" onclick="cerrarTurno()">Reintentar</button>
+        </div>
+      </div></div>`;
+    return;
+  }
   await fbSave('precios', precios); // el turno siguiente arranca con estos precios aunque nadie toque "Guardar precios"
   const draftLimpio = await fbLoad('draftActual') || {};
   delete draftLimpio[`T${T.num}`]; // el borrador de este turno ya no sirve: el dato definitivo quedó en turnosCerrados
