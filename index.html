@@ -113,6 +113,10 @@ tr:last-child td{border-bottom:none}
 #toast{position:fixed;bottom:24px;left:50%;transform:translateX(-50%) translateY(40px);background:#1a1a1a;color:#fff;padding:10px 22px;border-radius:999px;font-size:13px;opacity:0;transition:all .3s;z-index:300;pointer-events:none;white-space:nowrap}
 #toast.show{opacity:1;transform:translateX(-50%) translateY(0)}
 #toast.success{background:#3B6D11}#toast.error{background:#A32D2D}
+.eg{align-items:center;gap:10px;border-radius:10px;margin-bottom:12px;line-height:1.4}
+.eg-ok{background:#EAF3DE;color:#27500A;font-size:12px;font-weight:600;padding:5px 12px;width:fit-content;margin-left:auto}
+.eg-guardando{background:#E6F1FB;color:#0C447C;font-size:12px;font-weight:600;padding:5px 12px;width:fit-content;margin-left:auto}
+.eg-mal{background:#A32D2D;color:#fff;font-size:13.5px;padding:12px 16px;position:sticky;top:8px;z-index:60;box-shadow:0 4px 14px rgba(163,45,45,.35)}
 @media(max-width:600px){.header{flex-direction:column;align-items:flex-start}th,td{padding:7px 8px;font-size:12px}}
 </style>
 <!-- Firebase REST config -->
@@ -123,40 +127,220 @@ const FB_API_KEY = 'AIzaSyBnuu5MZYI_E8qKWGjgEpjX638lzYK_nMY';
 const FB_BASE = `https://firestore.googleapis.com/v1/projects/${FB_PROJECT}/databases/(default)/documents/combustible`;
 const FB_BASE_NOCHERO = `https://firestore.googleapis.com/v1/projects/${FB_PROJECT}/databases/(default)/documents/nochero`;
 
-// Devuelve {ok:true} o {ok:false, error}. Quien llame TIENE que mirarlo cuando lo que
-// guarda es plata: si esto falla en silencio, el empleado ve "turno cerrado" y el cierre
-// no quedó en ningún lado.
-async function fbSave(docName, data, base){
-  base = base || FB_BASE;
-  try{
-    const url = `${base}/${docName}?key=${FB_API_KEY}&updateMask.fieldPaths=data&updateMask.fieldPaths=updatedAt`;
-    const body = { fields: { data: { stringValue: JSON.stringify(data) }, updatedAt: { integerValue: String(Date.now()) } } };
-    const res = await fetch(url, { method:'PATCH', headers:{'Content-Type':'application/json'}, body: JSON.stringify(body) });
-    if(!res.ok){
-      let detalle='';
-      try{ const j=await res.json(); detalle=(j && j.error && j.error.message) || ('HTTP '+res.status); }catch(e){ detalle='HTTP '+res.status; }
-      console.warn('fbSave error:', docName, detalle);
-      return {ok:false, error:detalle};
-    }
-    return {ok:true};
-  } catch(e){ console.warn('fbSave error:', docName, e); return {ok:false, error:String((e&&e.message)||e)}; }
+// ═══════════════════════════════════════════════════
+// ACCESO A LA BASE
+// Tres reglas que este bloque hace cumplir en toda la plataforma:
+//  1. "No pude leer" y "no existe" son cosas distintas. Si un documento no se pudo leer,
+//     NO se escribe: jamás se pisa lo guardado con algo vacío por un corte de conexión.
+//  2. Toda modificación es leer → cambiar → escribir, y la escritura solo entra si nadie
+//     tocó el documento desde que se leyó. Si alguien lo tocó, se vuelve a leer y se rehace
+//     el cambio sobre lo nuevo: dos pantallas guardando a la vez no se pisan.
+//  3. Si la respuesta de una escritura se pierde, se averigua releyendo si entró o no,
+//     en vez de suponerlo.
+// ═══════════════════════════════════════════════════
+let FB_TIMEOUT_MS = 20000;            // un pedido que no responde se corta a los 20 segundos
+let FB_ESPERAS = [500, 1500];         // pausas antes de reintentar un pedido que falló por la red
+let _precondicionesSirven = true;     // si la base no aceptara escrituras condicionales, se comprueba a mano
+let _desfaseReloj = 0;                // hora real (la del servidor) menos la de esta computadora, en ms
+let _desfaseMedido = false;
+
+function dormir(ms){ return new Promise(r=>setTimeout(r, ms)); }
+function msgError(e){ return String((e && e.message) || e || 'error'); }
+
+// Cada respuesta de la base trae la hora del servidor. Con eso la plataforma sabe la hora
+// real aunque el reloj de la computadora esté mal puesto (ver ahoraAR).
+function anotarHoraServidor(fecha){
+  if(!fecha) return;
+  const t = Date.parse(fecha);
+  if(!isFinite(t) || t < 1700000000000) return;   // fecha absurda: no se usa
+  _desfaseReloj = t - Date.now();
+  _desfaseMedido = true;
 }
-async function fbLoad(docName, base){
-  base = base || FB_BASE;
+
+// Hace un pedido y lee la respuesta entera, con tope de tiempo. Tira si la red falla.
+async function pedir(url, opciones){
+  const ctl = (typeof AbortController!=='undefined') ? new AbortController() : null;
+  const corte = ctl ? setTimeout(()=>{ try{ ctl.abort(); }catch(e){} }, FB_TIMEOUT_MS) : null;
   try{
-    const url = `${base}/${docName}?key=${FB_API_KEY}`;
-    const res = await fetch(url);
-    if(res.status===404) return null;
-    if(!res.ok) return null;
-    const json = await res.json();
-    const val = json?.fields?.data?.stringValue;
-    return val ? JSON.parse(val) : null;
-  } catch(e){ console.warn('fbLoad error:', e); return null; }
+    const res = await fetch(url, Object.assign({}, opciones||{}, ctl ? {signal:ctl.signal} : {}));
+    let json = null;
+    try{ json = await res.json(); }catch(e){ json = null; }   // una página HTML (portal, proxy) o un cuerpo cortado
+    let fecha = null;
+    try{ fecha = (res.headers && res.headers.get) ? res.headers.get('date') : null; }catch(e){}
+    return {status:res.status, ok:!!res.ok, json, fecha};
+  } finally { if(corte) clearTimeout(corte); }
+}
+
+// Lee un documento.
+//   {ok:true, existe:true,  datos, version, texto}   version = marca de la última modificación
+//   {ok:true, existe:false, datos:null, version:null}   solo si la BASE dijo que no existe
+//   {ok:false, error, transitorio}                      no se pudo leer (¡no es lo mismo que vacío!)
+async function fbLeerUnaVez(docName, base){
+  let r;
+  try{ r = await pedir(`${base}/${docName}?key=${FB_API_KEY}`, {cache:'no-store'}); }
+  catch(e){ return {ok:false, transitorio:true, error:(e && e.name==='AbortError') ? 'la base tardó demasiado en responder' : 'no hay conexión con la base'}; }
+  const err = r.json && r.json.error;
+  if(r.status===404){
+    if(err && err.status==='NOT_FOUND'){ anotarHoraServidor(r.fecha); return {ok:true, existe:false, datos:null, version:null, texto:null}; }
+    return {ok:false, transitorio:true, error:'respuesta inesperada (no es de la base)'};
+  }
+  if(!r.ok) return {ok:false, transitorio:(r.status===408 || r.status===429 || r.status>=500), status:r.status,
+                    error:(err && err.message) ? String(err.message) : ('la base respondió HTTP '+r.status)};
+  if(!r.json || typeof r.json!=='object' || typeof r.json.name!=='string')
+    return {ok:false, transitorio:true, error:'respuesta inesperada (no es de la base)'};
+  anotarHoraServidor(r.fecha);
+  const val = r.json.fields && r.json.fields.data && r.json.fields.data.stringValue;
+  let datos = null;
+  if(typeof val==='string' && val!==''){
+    try{ datos = JSON.parse(val); }
+    catch(e){ return {ok:false, transitorio:false, danado:true, error:'el documento "'+docName+'" está dañado y no se puede leer'}; }
+  }
+  return {ok:true, existe:true, datos, version:r.json.updateTime||null, texto:(typeof val==='string' ? val : null)};
+}
+async function fbLeer(docName, base){
+  base = base || FB_BASE;
+  for(let i=0;;i++){
+    const r = await fbLeerUnaVez(docName, base);
+    if(r.ok || !r.transitorio || i>=FB_ESPERAS.length) return r;
+    await dormir(FB_ESPERAS[i]);
+  }
+}
+
+// Una escritura. cond = {version:'…'} (solo si sigue en esa versión) · {noExiste:true} · null
+//   {ok:true, version, eco}        entró (eco = lo que quedó guardado, según la base)
+//   {ok:false, conflicto:true}     no entró: alguien modificó el documento antes
+//   {ok:false, incierto:true}      no se sabe si entró (corte, demora, respuesta rara)
+//   {ok:false, error, status}      la base la rechazó
+async function fbEscribirUnaVez(docName, texto, base, cond){
+  let url = `${base}/${docName}?key=${FB_API_KEY}&updateMask.fieldPaths=data&updateMask.fieldPaths=updatedAt`;
+  const conCond = !!(cond && (cond.version || cond.noExiste));
+  if(conCond) url += cond.version ? ('&currentDocument.updateTime='+encodeURIComponent(cond.version)) : '&currentDocument.exists=false';
+  const body = JSON.stringify({fields:{data:{stringValue:texto}, updatedAt:{integerValue:String(Date.now())}}});
+  let r;
+  try{ r = await pedir(url, {method:'PATCH', headers:{'Content-Type':'application/json'}, body}); }
+  catch(e){ return {ok:false, incierto:true, error:(e && e.name==='AbortError') ? 'la base tardó demasiado en responder' : 'no hay conexión con la base'}; }
+  if(r.ok){
+    if(!r.json || typeof r.json.name!=='string') return {ok:false, incierto:true, error:'respuesta inesperada (no es de la base)'};
+    anotarHoraServidor(r.fecha);
+    const eco = r.json.fields && r.json.fields.data && r.json.fields.data.stringValue;
+    return {ok:true, version:r.json.updateTime||null, eco:(typeof eco==='string' ? eco : null)};
+  }
+  const err = r.json && r.json.error;
+  if(!err) return {ok:false, incierto:true, error:'respuesta inesperada (HTTP '+r.status+', no es de la base)'};
+  const estado = String(err.status||'');
+  const mensaje = err.message ? String(err.message) : ('la base respondió HTTP '+r.status);
+  if(r.status===408 || r.status===429 || r.status>=500) return {ok:false, incierto:true, error:mensaje, status:r.status};
+  if(conCond && (estado==='FAILED_PRECONDITION' || estado==='ABORTED' || estado==='ALREADY_EXISTS' || estado==='NOT_FOUND'))
+    return {ok:false, conflicto:true, error:mensaje};
+  return {ok:false, error:mensaje, status:r.status, estado, conCond};
+}
+
+// Escribe 'texto' solo si el documento sigue como estaba cuando se lo leyó ('leido' es lo
+// que devolvió fbLeer). Resuelve los casos turbios sin suponer nada.
+async function fbEscribirSiNoCambio(docName, texto, base, leido){
+  const sigueIgual = (x) => x.existe===leido.existe && x.version===leido.version && x.texto===leido.texto;
+  let ultimo = {ok:false, error:'no se pudo guardar'};
+  for(let vuelta=0; vuelta<=FB_ESPERAS.length; vuelta++){
+    if(vuelta>0) await dormir(FB_ESPERAS[vuelta-1]);
+    let cond = leido.existe ? {version:leido.version} : {noExiste:true};
+    if(!_precondicionesSirven || (leido.existe && !leido.version)){
+      // Sin escritura condicional: se comprueba a mano, releyendo justo antes de escribir
+      const antes = await fbLeer(docName, base);
+      if(!antes.ok) return {ok:false, error:antes.error};
+      if(!sigueIgual(antes)) return {ok:false, conflicto:true};
+      cond = null;
+    }
+    let r = await fbEscribirUnaVez(docName, texto, base, cond);
+    if(r.ok || r.conflicto) return r;
+    // No se sabe si entró, o la base rechazó el pedido: se relee para decidir con certeza
+    const ahora = await fbLeer(docName, base);
+    if(!ahora.ok) return {ok:false, error:r.error||ahora.error, incierto:true};
+    if(ahora.existe && ahora.texto===texto) return {ok:true, version:ahora.version, eco:ahora.texto};   // sí había entrado
+    if(!sigueIgual(ahora)) return {ok:false, conflicto:true};                                           // lo cambió otro
+    ultimo = r;
+    if(r.incierto) continue;                                                                             // no entró: se reintenta
+    if(cond && r.status===400 && !/exceeds the maximum|maximum allowed size|is longer than/i.test(String(r.error))){
+      // La base rechazó una escritura con condición y el documento no cambió: puede que no
+      // acepte la condición. Se prueba sin ella (recién se comprobó que nadie lo tocó).
+      r = await fbEscribirUnaVez(docName, texto, base, null);
+      if(!r.ok && r.incierto){
+        const d = await fbLeer(docName, base);
+        if(d.ok && d.existe && d.texto===texto) r = {ok:true, version:d.version, eco:d.texto};
+      }
+      if(r.ok){ _precondicionesSirven = false; console.warn('La base no aceptó la escritura condicional: se sigue comprobando a mano antes de cada guardado.'); return r; }
+      return {ok:false, error:r.error||ultimo.error, status:r.status};
+    }
+    return r;   // rechazo definitivo (tamaño, permisos…)
+  }
+  return {ok:false, error:ultimo.error||'no se pudo guardar'};
+}
+
+// Para que el "mutar" de fbActualizar pueda decir "no hay nada que guardar" (o "no corresponde")
+function fbCancelar(info){ return Object.assign({__cancelar:true}, info||{}); }
+
+// LEER → MODIFICAR → ESCRIBIR. 'mutar' recibe lo guardado (o null si el documento no existe)
+// y devuelve el valor nuevo COMPLETO, o fbCancelar({...}) para no escribir.
+// Puede llamarse más de una vez (si otra pantalla guardó en el medio), así que tiene que
+// calcular todo a partir de lo que recibe.
+//   {ok:true, datos, version}
+//   {ok:false, cancelado:true, ...info}
+//   {ok:false, error, etapa:'leer'|'escribir'|'mutar', incierto}
+async function fbActualizar(docName, mutar, base){
+  base = base || FB_BASE;
+  let rechazado = null, sinMotivo = 0;
+  for(let vuelta=0; vuelta<6; vuelta++){
+    const leido = await fbLeer(docName, base);
+    if(!leido.ok) return {ok:false, error:leido.error, etapa:'leer'};
+    // Red de seguridad: si la base rechazó la escritura diciendo "alguien lo cambió" pero el
+    // documento está idéntico a como se lo había leído, la condición no está funcionando como
+    // debe. A la segunda vez seguida se pasa a comprobar a mano (releer justo antes de
+    // escribir), para que la plataforma nunca quede sin poder guardar.
+    if(rechazado && leido.existe===rechazado.existe && leido.version===rechazado.version && leido.texto===rechazado.texto){
+      if(++sinMotivo>=2 && _precondicionesSirven){
+        _precondicionesSirven = false;
+        console.warn('La base rechazó dos veces una escritura condicional sin que el documento hubiera cambiado: se sigue comprobando a mano antes de cada guardado.');
+      }
+    } else sinMotivo = 0;
+    rechazado = null;
+    let nuevo;
+    try{ nuevo = await mutar(leido.existe ? leido.datos : null, leido); }
+    catch(e){ console.warn('fbActualizar:', docName, e); return {ok:false, error:'error interno al preparar el guardado ('+msgError(e)+')', etapa:'mutar'}; }
+    if(nuevo && nuevo.__cancelar) return Object.assign({ok:false, cancelado:true}, nuevo);
+    if(nuevo===undefined || nuevo===null) return {ok:false, error:'error interno: no había nada para guardar', etapa:'mutar'};
+    const texto = JSON.stringify(nuevo);
+    if(leido.existe && leido.texto===texto) return {ok:true, datos:nuevo, version:leido.version, sinCambios:true};
+    const r = await fbEscribirSiNoCambio(docName, texto, base, leido);
+    if(r.ok){
+      // La base devuelve lo que quedó guardado: tiene que ser EXACTAMENTE lo que se envió.
+      // (Si no lo devolviera, se relee para comprobarlo.)
+      let guardado = r.eco;
+      if(guardado===null || guardado===undefined){ const v = await fbLeer(docName, base); guardado = v.ok ? v.texto : null; }
+      if(guardado!==texto) return {ok:false, error:'no se pudo confirmar que la base guardó lo enviado', etapa:'verificar', incierto:true};
+      return {ok:true, datos:nuevo, version:r.version, texto};
+    }
+    if(r.conflicto){ rechazado = leido; await dormir(30 + Math.floor(Math.random()*120)); continue; }
+    return {ok:false, error:r.error||'no se pudo guardar', etapa:'escribir', incierto:!!r.incierto, status:r.status};
+  }
+  return {ok:false, error:'hay otra pantalla guardando al mismo tiempo; probá de nuevo en unos segundos', etapa:'escribir', conflicto:true};
+}
+
+// Escritura simple, sin condición: para lo que "gana el último" es lo correcto (precios
+// vigentes, estado del kerosene, copias de respaldo). Reintenta si la red falla.
+async function fbGuardar(docName, data, base){
+  base = base || FB_BASE;
+  const texto = JSON.stringify(data);
+  for(let i=0;;i++){
+    const r = await fbEscribirUnaVez(docName, texto, base, null);
+    if(r.ok) return {ok:true, version:r.version};
+    if(!r.incierto || i>=FB_ESPERAS.length) return {ok:false, error:r.error||'no se pudo guardar'};
+    await dormir(FB_ESPERAS[i]);
+  }
 }
 </script>
 </head>
 <body>
 <div id="toast"></div>
+<div id="aviso-version"></div>
 <div id="modal"></div>
 
 <!-- ═══════════════ LOGIN ═══════════════ -->
@@ -198,6 +382,8 @@ async function fbLoad(docName, base){
       </div>
     </div>
 
+    <div id="estado-guardado" class="eg" style="display:none"></div>
+    <div id="aviso-turno-viejo"></div>
     <div class="card">
       <div id="op-planilla-info" style="font-size:14px"></div>
     </div>
@@ -207,7 +393,7 @@ async function fbLoad(docName, base){
       <div class="precio-row" id="precios-wrap"></div>
       <div id="precio-kerosene-wrap" style="margin-top:14px;padding-top:12px;border-top:1px solid #f3f4f6"></div>
       <div id="avisos-precios-wrap"></div>
-      <div style="text-align:right"><button class="btn btn-sm btn-primary" onclick="guardarPrecios()"><i class="ti ti-device-floppy"></i> Guardar precios</button></div>
+      <div style="text-align:right"><button class="btn btn-sm btn-primary" id="btn-guardar-precios" onclick="guardarPrecios()"><i class="ti ti-device-floppy"></i> Guardar precios</button></div>
     </div>
 
     <div class="card">
@@ -232,7 +418,7 @@ async function fbLoad(docName, base){
       <div id="cascada-wrap"></div>
     </div>
 
-    <button class="btn btn-green btn-block" onclick="confirmarCierre()"><i class="ti ti-lock"></i> Cerrar e informar turno</button>
+    <button class="btn btn-green btn-block" id="btn-cerrar-turno" onclick="confirmarCierre()"><i class="ti ti-lock"></i> Cerrar e informar turno</button>
   </div>
 </div>
 
@@ -271,6 +457,12 @@ const P0=19186;
 const FK_INICIO='2026-06-13';
 const TURNOS=['mañana','tarde','noche'];
 
+// Versión de la plataforma. Se sube en CADA publicación: así una pantalla que quedó abierta
+// se entera de que hay una versión nueva y se actualiza sola (ver buscarActualizacion).
+const APP_VERSION = '2026.12.18.5';
+// Identifica a ESTA pantalla (esta pestaña, desde que se abrió) entre todas las que estén usando la plataforma
+const SESION = Math.random().toString(36).slice(2) + Date.now().toString(36);
+
 // Usuarios base: viven en el código y son el piso seguro del login.
 // Nunca se borran (si alguien deja de trabajar se BLOQUEA), así el acceso jamás
 // depende de que Firebase responda. Los usuarios agregados desde el panel se
@@ -302,10 +494,9 @@ function aplicarUsuarios(extra){
   }
 }
 async function cargarUsuariosExtra(){
-  try{
-    const extra = await fbLoad('usuariosExtra', FB_BASE_NOCHERO); // compartido con Stock Nochero
-    if(extra) aplicarUsuarios(extra);
-  }catch(e){ /* si falla, quedan los usuarios base: el login nunca se rompe */ }
+  const r = await fbLeer('usuariosExtra', FB_BASE_NOCHERO); // compartido con Stock Nochero
+  if(r.ok && Array.isArray(r.datos)) aplicarUsuarios(r.datos);
+  // si no se pudo leer, quedan los usuarios base: el desplegable del login nunca queda vacío
 }
 
 // Estructura fija de surtidores / caras / picos — un producto por pico
@@ -436,8 +627,19 @@ function normalizarMediciones(arr){
 // ═══════════════════════════════════════════════════
 // FECHA / TURNO (idéntico algoritmo a Stock Nochero)
 // ═══════════════════════════════════════════════════
+// La hora sale del SERVIDOR, no del reloj de la computadora. Una PC con la hora mal puesta
+// (pila gastada, alguien que la cambió a mano, zona horaria equivocada) le asignaría el
+// turno y el número de planilla equivocados a lo que carga el empleado. Solo se corrige
+// un desfase grande: una diferencia de segundos es ruido de la medición.
+const DESFASE_TOLERADO_MS = 90*1000;
+function desfaseAplicado(){ return (_desfaseMedido && Math.abs(_desfaseReloj) > DESFASE_TOLERADO_MS) ? _desfaseReloj : 0; }
+function ahoraReal(){ return Date.now() + desfaseAplicado(); }
+function hhmmAR(ms){
+  const d=new Date(ms); const ar=new Date(d.getTime()+d.getTimezoneOffset()*60000-3*3600000);
+  return String(ar.getHours()).padStart(2,'0')+':'+String(ar.getMinutes()).padStart(2,'0');
+}
 function ahoraAR(){
-  const now=new Date();
+  const now=new Date(ahoraReal());
   const utc=now.getTime()+now.getTimezoneOffset()*60000;
   const ar=new Date(utc-3*3600000);
   const y=ar.getFullYear(), mo=String(ar.getMonth()+1).padStart(2,'0'), d=String(ar.getDate()).padStart(2,'0');
@@ -546,14 +748,26 @@ let bloqueados={}; // se cargan desde Firebase; ningún usuario bloqueado por de
 // ARCHIVO MENSUAL DE TURNOS
 // Firestore no acepta documentos de más de 1 MB. A 3 turnos por día, 'turnosCerrados'
 // llegaría al tope en pocos meses y los cierres empezarían a fallar. Por eso los turnos
-// de meses ya pasados se mueven a un documento por mes ('turnosCerrados_2026_12') y el
-// principal queda solo con lo reciente, que es lo que se usa todos los días.
-// Regla de oro del archivado: NUNCA se saca un turno del principal sin haber confirmado,
-// releyendo, que quedó guardado en su archivo.
+// viejos se mueven a un documento por mes ('turnosCerrados_2026_12') y el principal queda
+// solo con lo reciente, que es lo que se usa todos los días.
+// Regla de oro del archivado: NUNCA se saca un turno del principal sin haber confirmado
+// que quedó guardado en su archivo, y que el índice ya sabe que ese mes existe.
 // ═══════════════════════════════════════════════════
-const MESES_EN_VIVO = 2;              // el mes en curso y el anterior quedan en el principal
-const TOPE_ARCHIVAR = 600 * 1024;     // a partir de este tamaño el cierre archiva lo viejo
+const MESES_EN_VIVO = 2;                 // el mes en curso y el anterior quedan en el principal
+const TOPE_ARCHIVAR = 600 * 1024;        // a partir de este tamaño el cierre archiva lo viejo
+const OBJETIVO_ARCHIVO = 400 * 1024;     // …y si aun así queda grande, saca los más viejos hasta bajar de acá
+const TOPE_DURO = 900 * 1024;            // un cierre nunca intenta escribir un principal más grande que esto
+const TURNOS_SIEMPRE_EN_VIVO = 30;       // los últimos 30 turnos (10 días) no se archivan nunca por tamaño
 
+// Tamaño real en bytes (UTF-8), que es como lo cuenta la base: la ñ y las tildes pesan 2.
+function bytesUtf8(s){
+  let n=0;
+  for(let i=0;i<s.length;i++){
+    const c=s.charCodeAt(i);
+    if(c<0x80) n++; else if(c<0x800) n+=2; else if(c>=0xD800 && c<=0xDBFF){ n+=4; i++; } else n+=3;
+  }
+  return n;
+}
 function docDelMes(fk){ return 'turnosCerrados_' + String(fk).slice(0,7).replace('-','_'); }
 // Primer día del mes a partir del cual los turnos se quedan en el documento principal
 function fkLimiteEnVivo(fkHoy){
@@ -561,22 +775,46 @@ function fkLimiteEnVivo(fkHoy){
   const d = new Date(Date.UTC(y, m-1-(MESES_EN_VIVO-1), 1));
   return d.getUTCFullYear()+'-'+String(d.getUTCMonth()+1).padStart(2,'0')+'-01';
 }
-let _cacheArchivo = {};               // doc -> turnos, para no pedir dos veces lo mismo
+
+// Las lecturas del historial devuelven TODO o tiran un error; nunca un pedazo. Un reporte
+// al que le falta un mes sin avisar es peor que un reporte que no carga.
+function ErrorDeLectura(msg){ const e = new Error(msg); e.deLectura = true; return e; }
+
+let _cacheArchivo = {};               // doc -> {version, datos}: lo ya bajado, mientras nadie lo modifique
 function olvidarCacheArchivo(){ _cacheArchivo = {}; }
+// Marca de última modificación de un documento, sin bajarlo entero
+async function fbVersion(docName){
+  let r;
+  try{ r = await pedir(`${FB_BASE}/${docName}?key=${FB_API_KEY}&mask.fieldPaths=updatedAt`, {cache:'no-store'}); }
+  catch(e){ return {ok:false}; }
+  const err = r.json && r.json.error;
+  if(r.status===404 && err && err.status==='NOT_FOUND') return {ok:true, existe:false, version:null};
+  if(!r.ok || !r.json || typeof r.json.name!=='string' || !r.json.updateTime) return {ok:false};
+  return {ok:true, existe:true, version:r.json.updateTime};
+}
 async function mesesArchivados(){
-  const idx = await fbLoad('turnosArchivo');
-  return (idx && Array.isArray(idx.meses)) ? idx.meses : [];
+  const r = await fbLeer('turnosArchivo');
+  if(!r.ok) throw ErrorDeLectura('no se pudo leer el índice de meses archivados: '+r.error);
+  return (r.datos && Array.isArray(r.datos.meses)) ? r.datos.meses.filter(m=>/^\d{4}_\d{2}$/.test(String(m))) : [];
 }
 async function cargarArchivoMes(doc){
-  if(_cacheArchivo[doc] !== undefined) return _cacheArchivo[doc];
-  const d = await fbLoad(doc);
-  _cacheArchivo[doc] = d || {};
-  return _cacheArchivo[doc];
+  const c = _cacheArchivo[doc];
+  if(c){
+    const v = await fbVersion(doc);
+    if(v.ok && v.existe && v.version===c.version) return c.datos;   // nadie lo tocó: sirve lo ya bajado
+  }
+  const r = await fbLeer(doc);
+  if(!r.ok) throw ErrorDeLectura('no se pudo leer el archivo de '+doc.replace('turnosCerrados_','').replace('_','/')+': '+r.error);
+  const datos = (r.datos && typeof r.datos==='object' && !Array.isArray(r.datos)) ? r.datos : {};
+  if(r.existe && r.version) _cacheArchivo[doc] = {version:r.version, datos}; else delete _cacheArchivo[doc];
+  return datos;
 }
 // Todos los turnos: el documento principal más los archivos mensuales que hagan falta.
 // Si se pasan fechas, solo trae los meses de ese rango; si no, trae todo.
 async function cargarTurnosHistorico(fkDesde, fkHasta){
-  const vivos = await fbLoad('turnosCerrados') || {};
+  const rv = await fbLeer('turnosCerrados');
+  if(!rv.ok) throw ErrorDeLectura('no se pudieron leer los turnos cerrados: '+rv.error);
+  const vivos = (rv.datos && typeof rv.datos==='object' && !Array.isArray(rv.datos)) ? rv.datos : {};
   let meses = await mesesArchivados();
   if(fkDesde || fkHasta){
     const d = (fkDesde||'0000-00').slice(0,7).replace('-','_');
@@ -587,99 +825,179 @@ async function cargarTurnosHistorico(fkDesde, fkHasta){
   const partes = await Promise.all(meses.map(m => cargarArchivoMes('turnosCerrados_'+m)));
   return Object.assign({}, ...partes, vivos); // lo vivo pisa al archivo, nunca al revés
 }
-// Mueve a su archivo mensual los turnos de meses ya cerrados. Devuelve cuántos movió.
-async function archivarTurnosViejos(){
-  const vivos = await fbLoad('turnosCerrados') || {};
+
+// Qué turnos del principal toca mover, agrupados por documento mensual.
+function elegirTurnosParaArchivar(vivos, forzar){
+  const claves = Object.keys(vivos).filter(k => /^T\d+$/.test(k) && vivos[k] && /^\d{4}-\d{2}-\d{2}$/.test(String(vivos[k].fk||'')))
+                       .sort((a,b)=>parseInt(a.slice(1),10)-parseInt(b.slice(1),10));
   const limite = fkLimiteEnVivo(ahoraAR().fk);
-  const porMes = {};
-  Object.entries(vivos).forEach(([k,v])=>{
-    if(!v || !v.fk || !/^T\d+$/.test(k)) return;
-    if(v.fk >= limite) return;                       // reciente: se queda donde está
-    const doc = docDelMes(v.fk);
-    (porMes[doc] = porMes[doc] || {})[k] = v;
-  });
-  const docs = Object.keys(porMes);
+  const elegidos = {};
+  let bytes = bytesUtf8(JSON.stringify(vivos));
+  const tomar = (k)=>{
+    const doc = docDelMes(vivos[k].fk);
+    (elegidos[doc] = elegidos[doc] || {})[k] = vivos[k];
+    bytes -= bytesUtf8(JSON.stringify(vivos[k])) + k.length + 4;
+  };
+  // 1) Lo de meses ya pasados: la regla de siempre
+  claves.forEach(k => { if(vivos[k].fk < limite) tomar(k); });
+  // 2) Si aun así el documento sigue grande (turnos muy pesados, muchas cuentas corrientes),
+  //    salen los más viejos hasta dejarlo holgado. Los últimos 10 días no se tocan nunca.
+  if(bytes >= TOPE_ARCHIVAR || (forzar && bytes >= OBJETIVO_ARCHIVO)){
+    const protegidos = new Set(claves.slice(-TURNOS_SIEMPRE_EN_VIVO));
+    for(const k of claves){
+      if(bytes < OBJETIVO_ARCHIVO) break;
+      if(protegidos.has(k)) break;
+      const doc = docDelMes(vivos[k].fk);
+      if(elegidos[doc] && elegidos[doc][k]) continue;
+      tomar(k);
+    }
+  }
+  return elegidos;
+}
+
+// Mueve turnos del principal a su archivo mensual. Devuelve {movidos, meses, error?}.
+// El orden está pensado para que un corte en CUALQUIER punto no deje ningún turno fuera
+// de lo que leen los reportes:
+//   (1) el índice anota que el mes existe   (si se corta acá: un mes anotado y vacío, inofensivo)
+//   (2) el archivo recibe los turnos         (si se corta acá: están en los dos lados, inofensivo)
+//   (3) recién entonces salen del principal, y solo los que siguen idénticos a lo archivado
+async function archivarTurnosViejos(opciones){
+  const forzar = !!(opciones && opciones.forzar);
+  const rv = await fbLeer('turnosCerrados');
+  if(!rv.ok) return {movidos:0, meses:[], error:'no se pudo leer el documento principal: '+rv.error};
+  const vivos = (rv.datos && typeof rv.datos==='object' && !Array.isArray(rv.datos)) ? rv.datos : {};
+  const elegidos = elegirTurnosParaArchivar(vivos, forzar);
+  const docs = Object.keys(elegidos);
   if(!docs.length) return {movidos:0, meses:[]};
 
-  const archivadosOk = [];
+  // (1) índice primero
+  const mesesNuevos = docs.map(d=>d.replace('turnosCerrados_',''));
+  const ri = await fbActualizar('turnosArchivo', (idx)=>{
+    const meses = new Set((idx && Array.isArray(idx.meses)) ? idx.meses : []);
+    mesesNuevos.forEach(m=>meses.add(m));
+    return {meses:[...meses].sort(), actualizado:ahoraAR().fk};
+  });
+  if(!ri.ok) return {movidos:0, meses:[], error:'no se pudo actualizar el índice de meses: '+ri.error};
+
+  // (2) cada archivo mensual: sumar los turnos (sin perder los que ya tenía) y confirmar
+  const archivados = {};   // k -> el turno, exactamente como quedó archivado
+  const mesesOk = [];
   for(const doc of docs){
-    const yaEstaba = await fbLoad(doc) || {};
-    const juntos = {...yaEstaba, ...porMes[doc]};
-    const guardado = await fbSave(doc, juntos);
-    if(!guardado.ok){ console.warn('No se pudo archivar', doc, guardado.error); continue; }
-    // Releer y confirmar que están TODOS antes de sacarlos del principal
-    _cacheArchivo[doc] = undefined;
-    const confirmado = await fbLoad(doc) || {};
-    const faltan = Object.keys(porMes[doc]).filter(k => !confirmado[k]);
+    const ra = await fbActualizar(doc, (ya)=> Object.assign({}, (ya && typeof ya==='object' && !Array.isArray(ya)) ? ya : {}, elegidos[doc]));
+    delete _cacheArchivo[doc];
+    if(!ra.ok){ console.warn('No se pudo archivar', doc, ra.error); continue; }
+    const faltan = Object.keys(elegidos[doc]).filter(k => !ra.datos || !ra.datos[k]);
     if(faltan.length){ console.warn('El archivo', doc, 'no quedó completo; no saco nada'); continue; }
-    archivadosOk.push(doc);
+    Object.keys(elegidos[doc]).forEach(k => { archivados[k] = JSON.stringify(elegidos[doc][k]); });
+    mesesOk.push(doc);
   }
-  if(!archivadosOk.length) return {movidos:0, meses:[], error:'no se pudo archivar ningún mes'};
+  if(!mesesOk.length) return {movidos:0, meses:[], error:'no se pudo archivar ningún mes'};
 
-  // Recién ahora se sacan del principal. Se relee por si alguien cerró un turno mientras tanto.
-  const actuales = await fbLoad('turnosCerrados') || {};
-  let movidos = 0;
-  archivadosOk.forEach(doc => Object.keys(porMes[doc]).forEach(k => { if(actuales[k]){ delete actuales[k]; movidos++; } }));
-  const limpio = await fbSave('turnosCerrados', actuales);
-  if(!limpio.ok) return {movidos:0, meses:[], error:limpio.error};
-
-  // Índice de meses archivados, para saber qué documentos existen
-  const idx = await fbLoad('turnosArchivo') || {};
-  const meses = new Set(Array.isArray(idx.meses) ? idx.meses : []);
-  archivadosOk.forEach(doc => meses.add(doc.replace('turnosCerrados_','')));
-  await fbSave('turnosArchivo', {meses:[...meses].sort(), actualizado:ahoraAR().fk});
-  olvidarCacheArchivo();
-  turnosCerrados = actuales;
-  return {movidos, meses:archivadosOk.map(d=>d.replace('turnosCerrados_',''))};
+  // (3) sacarlos del principal. Si entre tanto alguien reabrió y volvió a cerrar uno de esos
+  //     turnos, ya no es idéntico a lo archivado: ese se queda (se archivará la próxima vez).
+  let movidos = 0, ausentes = [];
+  const rp = await fbActualizar('turnosCerrados', (actuales)=>{
+    actuales = (actuales && typeof actuales==='object' && !Array.isArray(actuales)) ? actuales : {};
+    movidos = 0; ausentes = [];
+    Object.keys(archivados).forEach(k => {
+      if(!actuales[k]) ausentes.push(k);
+      else if(JSON.stringify(actuales[k])===archivados[k]){ delete actuales[k]; movidos++; }
+    });
+    return movidos ? actuales : fbCancelar({nada:true});
+  });
+  if(!rp.ok && !rp.cancelado) return {movidos:0, meses:[], error:'no se pudieron sacar del principal: '+rp.error};
+  if(ausentes.length) await retirarCopiasDeTurnosQuitados(ausentes, archivados);
+  return {movidos, meses:mesesOk.map(d=>d.replace('turnosCerrados_',''))};
 }
-// Busca un turno esté donde esté: en el documento del mes en curso o en un archivo mensual.
+// Caso rarísimo: justo mientras se archivaba, alguien BORRÓ o REABRIÓ uno de esos turnos
+// (lo sacó del principal). La copia que se acaba de archivar haría que "reaparezca" cerrado.
+// Solo se retira si consta que fue eso: el turno está, idéntico, en la papelera o en un
+// borrador. Si no consta (por ejemplo, lo movió otra pantalla que también archivaba), la
+// copia archivada NO se toca: ante la duda, un turno de más y nunca uno de menos.
+async function retirarCopiasDeTurnosQuitados(claves, archivados){
+  try{
+    const [rpap, rdr] = await Promise.all([fbLeer('papelera'), fbLeer('draftActual')]);
+    if(!rpap.ok || !rdr.ok) return;
+    const items = (rpap.datos && Array.isArray(rpap.datos.items)) ? rpap.datos.items : [];
+    const borr = (rdr.datos && typeof rdr.datos==='object') ? rdr.datos : {};
+    const quitados = claves.filter(k=>{
+      const t = JSON.parse(archivados[k]);
+      if(items.some(x=>x && x.k===k && JSON.stringify(x.turno)===archivados[k])) return true;          // borrado
+      const b = borr[k];                                                                                // reabierto
+      return !!(b && b.reabierto && JSON.stringify(b.mediciones)===JSON.stringify(t.mediciones||[]) && JSON.stringify(b.cuentaCorriente)===JSON.stringify(t.cuentaCorriente||[]));
+    });
+    const porDoc = {};
+    quitados.forEach(k=>{ const doc = docDelMes(JSON.parse(archivados[k]).fk); (porDoc[doc] = porDoc[doc] || []).push(k); });
+    for(const doc of Object.keys(porDoc)){
+      await fbActualizar(doc, (a)=>{
+        a = (a && typeof a==='object' && !Array.isArray(a)) ? a : {};
+        let n = 0;
+        porDoc[doc].forEach(k=>{ if(a[k] && JSON.stringify(a[k])===archivados[k]){ delete a[k]; n++; } });
+        return n ? a : fbCancelar({});
+      });
+      delete _cacheArchivo[doc];
+    }
+  }catch(e){ console.warn('retirarCopiasDeTurnosQuitados:', e); }
+}
+// Busca un turno esté donde esté: en el documento principal o en un archivo mensual.
+// Devuelve el turno, o null si no existe. Tira si no se pudo leer.
 async function buscarTurnoCerrado(k){
-  const vivos = await fbLoad('turnosCerrados') || {};
-  if(vivos[k]) return vivos[k];
+  const rv = await fbLeer('turnosCerrados');
+  if(!rv.ok) throw ErrorDeLectura('no se pudieron leer los turnos cerrados: '+rv.error);
+  if(rv.datos && rv.datos[k]) return rv.datos[k];
   for(const m of await mesesArchivados()){
     const a = await cargarArchivoMes('turnosCerrados_'+m);
     if(a && a[k]) return a[k];
   }
   return null;
 }
-// Lo saca de donde esté. Importante: escribe SOLO en el documento donde estaba, nunca
-// vuelca el histórico entero en el principal (eso desarmaría el archivo).
-async function quitarTurnoCerrado(k){
-  const vivos = await fbLoad('turnosCerrados') || {};
-  if(vivos[k]){
-    delete vivos[k];
-    const r = await fbSave('turnosCerrados', vivos);
-    if(!r.ok) return {ok:false, error:r.error};
-    turnosCerrados = vivos;
-    return {ok:true, donde:'turnosCerrados'};
-  }
-  for(const m of await mesesArchivados()){
+// Lo saca de donde esté. Escribe SOLO en el documento donde estaba, nunca vuelca el
+// histórico entero en el principal (eso desarmaría el archivo). Si se pasa 'esperado',
+// solo lo saca si sigue siendo exactamente ese (nadie lo cambió en el medio).
+async function quitarTurnoCerrado(k, esperado){
+  const esperadoTxt = esperado ? JSON.stringify(esperado) : null;
+  let quitado = null;
+  const mutar = (v)=>{
+    v = (v && typeof v==='object' && !Array.isArray(v)) ? v : {};
+    if(!v[k]) return fbCancelar({noEsta:true});
+    if(esperadoTxt && JSON.stringify(v[k])!==esperadoTxt) return fbCancelar({cambio:true});
+    quitado = v[k]; delete v[k]; return v;
+  };
+  let r = await fbActualizar('turnosCerrados', mutar);
+  if(r.ok) return {ok:true, donde:'turnosCerrados', turno:quitado};
+  if(!r.cancelado) return {ok:false, error:r.error};
+  if(r.cambio) return {ok:false, error:'el turno cambió mientras tanto; volvé a intentarlo'};
+  let meses;
+  try{ meses = await mesesArchivados(); }catch(e){ return {ok:false, error:msgError(e)}; }
+  for(const m of meses){
     const doc = 'turnosCerrados_'+m;
-    const a = await fbLoad(doc) || {};
-    if(a[k]){
-      delete a[k];
-      const r = await fbSave(doc, a);
-      if(!r.ok) return {ok:false, error:r.error};
-      _cacheArchivo[doc] = a;
-      return {ok:true, donde:doc};
-    }
+    r = await fbActualizar(doc, mutar);
+    delete _cacheArchivo[doc];
+    if(r.ok) return {ok:true, donde:doc, turno:quitado};
+    if(!r.cancelado) return {ok:false, error:r.error};
+    if(r.cambio) return {ok:false, error:'el turno cambió mientras tanto; volvé a intentarlo'};
   }
-  return {ok:false, error:'no se encontró el turno'};
+  return {ok:false, noEsta:true, error:'no se encontró el turno'};
 }
 // Baja TODO a un archivo, para tener una copia fuera de la plataforma. Es el respaldo
 // que se puede guardar en Drive o en una compu: si la base se pierde, esto la reconstruye.
+// Si alguna parte no se pudo leer, NO se baja nada: un respaldo incompleto con cartel de
+// éxito es el peor respaldo posible.
 async function descargarRespaldo(){
   try{
     toast('Armando el respaldo…','');
     const todos = await cargarTurnosHistorico();
+    const leer = async (doc)=>{ const r = await fbLeer(doc); if(!r.ok) throw ErrorDeLectura('no se pudo leer "'+doc+'": '+r.error); return r.datos; };
     const datos = {
       estacion: 'Valle María — Combustibles Cierre',
       generado: ahoraAR().fk + ' ' + ahoraAR().hhmm,
+      version: APP_VERSION,
       turnos: todos,
       cantidadTurnos: Object.keys(todos).filter(k=>/^T\d+$/.test(k)).length,
-      precios: precios,
-      borradores: await fbLoad('draftActual') || {},
-      cobranzas: await fbLoad('cobranzas') || {},
+      precios: await leer('precios') || {},
+      borradores: await leer('draftActual') || {},
+      cobranzas: await leer('cobranzas') || [],
+      papelera: await leer('papelera') || {},
       mesesArchivados: await mesesArchivados(),
     };
     const txt = JSON.stringify(datos, null, 1);
@@ -690,17 +1008,34 @@ async function descargarRespaldo(){
     toast(`✓ Respaldo de ${datos.cantidadTurnos} turnos descargado`,'success');
   }catch(e){
     console.warn('descargarRespaldo:', e);
-    toast('No se pudo armar el respaldo: '+((e&&e.message)||e),'error');
+    toast('No se bajó el respaldo: '+msgError(e),'error');
   }
 }
 // Después de cerrar: si el documento está creciendo, archivar. No frena el cierre.
 async function archivarSiHaceFalta(cerrados){
   try{
-    const bytes = JSON.stringify(cerrados||{}).length;
+    const bytes = bytesUtf8(JSON.stringify(cerrados||{}));
     if(bytes < TOPE_ARCHIVAR) return;
     const r = await archivarTurnosViejos();
     if(r.movidos) console.log('Archivados', r.movidos, 'turnos en', r.meses.join(', '));
   }catch(e){ console.warn('archivarSiHaceFalta:', e); }
+}
+// Copia diaria: una por día de la semana (7 copias que rotan), con el estado ANTERIOR al
+// primer cierre de cada día. Si algo se rompiera y nadie lo notara enseguida, hay una
+// semana para volver atrás. Va por detrás: nunca frena ni hace fallar un cierre.
+async function respaldoDiario(previos){
+  try{
+    const hoy = ahoraAR().fk;
+    const re = await fbLeer('respaldoDiario');
+    if(!re.ok) return;
+    const est = (re.datos && typeof re.datos==='object') ? re.datos : {};
+    if(est.ultimo === hoy) return;
+    const dia = new Date(hoy+'T12:00:00').getDay();
+    const g = await fbGuardar('turnosCerrados_respaldo_d'+dia, {turnos:previos, hecho:hoy+' '+ahoraAR().hhmm});
+    if(!g.ok) return;
+    const copias = Object.assign({}, est.copias||{}); copias['d'+dia] = hoy;
+    await fbGuardar('respaldoDiario', {ultimo:hoy, copias});
+  }catch(e){ console.warn('respaldoDiario:', e); }
 }
 
 function showScreen(id){document.querySelectorAll('.screen').forEach(s=>s.classList.remove('active'));document.getElementById('screen-'+id).classList.add('active');}
@@ -709,40 +1044,211 @@ function toast(msg,type){const t=document.getElementById('toast');t.textContent=
 document.addEventListener('DOMContentLoaded', async ()=>{
   const sel=document.getElementById('sel-user');
   USERS.forEach(u=>{const o=document.createElement('option');o.value=u.id;o.textContent=u.name+(u.role==='admin'?' (Admin)':'');sel.appendChild(o);});
-  document.getElementById('login-info').innerHTML=
-    `<strong style="font-size:15px;color:#1a1a1a">${T.hora} hs</strong><br>Turno <strong>${T.nombre}</strong> · ${T.fecha}<br>Planilla <strong>${pStr(T.num)}</strong>`;
-  const b = await fbLoad('bloqueados');
-  if(b) bloqueados = b;
+  pintarLoginInfo();
+  const rb = await fbLeer('bloqueados');
+  if(rb.ok && rb.datos && typeof rb.datos==='object') bloqueados = rb.datos;
+  pintarLoginInfo();     // ahora con la hora real, por si el reloj de la computadora está mal
   await cargarUsuariosExtra();
+  limpiarEspejosViejos();
 });
+
+// Lo que muestra la pantalla de ingreso: hora, turno y planilla que corresponden AHORA.
+// Se repinta sola (ver latido): una pantalla que quedó abierta horas no muestra un turno viejo.
+function pintarLoginInfo(){
+  const el = document.getElementById('login-info');
+  if(!el) return;
+  const t = turnoActual();
+  let aviso = '';
+  if(desfaseAplicado()){
+    aviso = `<div class="alert alert-warning" style="margin-top:10px;text-align:left"><i class="ti ti-clock"></i><span>El reloj de esta computadora está mal: marca las <strong>${hhmmAR(Date.now())}</strong> y son las <strong>${t.hora}</strong>. La plataforma usa la hora real, pero conviene corregirlo.</span></div>`;
+  }
+  el.innerHTML = `<strong style="font-size:15px;color:#1a1a1a">${t.hora} hs</strong><br>Turno <strong>${t.nombre}</strong> · ${t.fecha}<br>Planilla <strong>${pStr(t.num)}</strong>${aviso}<div style="font-size:11px;color:#b6bcc6;margin-top:8px">versión ${APP_VERSION}</div>`;
+}
+
+// ═══════════════════════════════════════════════════
+// ACTUALIZACIÓN AUTOMÁTICA
+// Una pestaña que queda abierta sigue corriendo la versión con la que se abrió, aunque
+// después se haya publicado un arreglo. Por eso la plataforma mira cada tanto si hay una
+// versión nueva: si nadie está cargando nada (pantalla de ingreso), se actualiza sola; si
+// hay alguien trabajando, avisa y se actualiza cuando sale.
+// ═══════════════════════════════════════════════════
+let _versionNueva = null;
+function compararVersion(a, b){
+  const A=String(a).split(/\D+/).filter(x=>x!=='').map(Number), B=String(b).split(/\D+/).filter(x=>x!=='').map(Number);
+  for(let i=0;i<Math.max(A.length,B.length);i++){ const d=(A[i]||0)-(B[i]||0); if(d) return d<0?-1:1; }
+  return 0;
+}
+async function versionPublicada(){
+  try{
+    const r = await fetch(location.pathname + '?_=' + Date.now(), {cache:'no-store'});
+    if(!r.ok) return null;
+    const t = await r.text();
+    const m = t.match(/const APP_VERSION\s*=\s*'([0-9.]+)'/);
+    return m ? m[1] : null;
+  }catch(e){ return null; }
+}
+function recargarPagina(url){ location.replace(url); }
+function hayGuardadosPendientes(){ return Object.keys(_colaBorr).length>0 || _guardandoBorr; }
+// Devuelve true si encontró una versión más nueva que esta.
+async function buscarActualizacion(puedeRecargar){
+  const v = await versionPublicada();
+  if(!v || compararVersion(v, APP_VERSION) <= 0) return false;
+  _versionNueva = v;
+  if(puedeRecargar && !currentUser && !hayGuardadosPendientes()){
+    // Una sola recarga automática por versión: si después de recargar la pantalla sigue
+    // vieja (caché intermedio), no entra en un ciclo; queda el aviso para hacerlo a mano.
+    let yaProbado = null;
+    try{ yaProbado = sessionStorage.getItem('ccierre_recarga'); }catch(e){}
+    if(yaProbado !== v){
+      try{ sessionStorage.setItem('ccierre_recarga', v); }catch(e){}
+      recargarPagina(location.pathname + '?v=' + encodeURIComponent(v));
+      return true;
+    }
+  }
+  pintarAvisoVersion();
+  return true;
+}
+function pintarAvisoVersion(){
+  const el = document.getElementById('aviso-version');
+  if(!el) return;
+  if(!_versionNueva){ el.innerHTML=''; return; }
+  el.innerHTML = `<div style="background:#0C447C;color:#fff;padding:9px 14px;font-size:13px;display:flex;gap:10px;align-items:center;justify-content:center;flex-wrap:wrap">
+    <span><i class="ti ti-download"></i> Hay una versión nueva de la plataforma.${currentUser?' Se actualiza sola cuando salgas.':''}</span>
+    <button class="btn btn-sm" style="background:#fff" onclick="actualizarAhora()">Actualizar ahora</button></div>`;
+}
+function actualizarAhora(){
+  if(hayGuardadosPendientes()){ toast('Esperá a que termine de guardar y probá de nuevo','error'); return; }
+  recargarPagina(location.pathname + '?v=' + encodeURIComponent(_versionNueva || Date.now()));
+}
+// Cada 30 segundos: repinta lo que depende de la hora y, cada 5 minutos, busca versión nueva.
+let _latidos = 0;
+async function latido(){
+  _latidos++;
+  try{
+    const enLogin = document.getElementById('screen-login').classList.contains('active');
+    if(enLogin) pintarLoginInfo(); else pintarAvisoTurnoViejo();
+    if(_latidos % 10 === 0){
+      const passVacio = !(document.getElementById('inp-pass').value);
+      await buscarActualizacion(enLogin && passVacio);
+    }
+  }catch(e){ console.warn('latido:', e); }
+}
+setInterval(latido, 30000);
+document.addEventListener('visibilitychange', ()=>{ if(!document.hidden){ try{ if(document.getElementById('screen-login').classList.contains('active')) pintarLoginInfo(); else pintarAvisoTurnoViejo(); }catch(e){} } });
+// Si quedan cambios sin subir, el navegador pregunta antes de cerrar la pestaña.
+window.addEventListener('beforeunload', (e)=>{ if(hayGuardadosPendientes()){ e.preventDefault(); e.returnValue=''; return ''; } });
 
 // ═══════════════════════════════════════════════════
 // LOGIN
 // ═══════════════════════════════════════════════════
-// Selector de turno durante la ventana de cambio (5:45-7:15 / 13:45-15:15 / 21:45-23:15)
-// ═══ Admin: abrir cualquier planilla (desde el 10/7) para cargar, editar o reabrir ═══
-async function abrirPlanillaAdmin(fk, ti){
-  T = armarTurno(fk, ti);
-  document.getElementById('op-user-badge').textContent = currentUser.name+' · Admin';
-  await cargarEstadoTurno();
+// Abre una planilla en la pantalla de carga. Si no se pudo LEER, no muestra nada editable:
+// avisa y deja reintentar. (Mostrar una planilla vacía "por las dudas" es lo que hacía que
+// lo cargado encima terminara pisando lo que ya estaba guardado.)
+let _reintento = null;
+let ESPERA_COLA_MS = 4000;
+async function abrirPlanilla(Tn){
+  document.getElementById('modal').innerHTML = `<div class="modal-overlay"><div class="modal" style="max-width:320px"><p style="margin:0;font-size:14px;color:#374151"><i class="ti ti-refresh"></i> Cargando la planilla ${pStr(Tn.num)}…</p></div></div>`;
+  await vaciarColaBorradores(ESPERA_COLA_MS);     // lo último que se tocó termina de subir antes de leer
+  const r = await cargarEstadoTurno(Tn);
+  if(!r.ok){
+    _reintento = ()=>abrirPlanilla(Tn);
+    document.getElementById('modal').innerHTML = `
+      <div class="modal-overlay"><div class="modal" style="max-width:480px">
+        <h2 style="color:#A32D2D"><i class="ti ti-wifi-off"></i> No se pudo cargar la planilla</h2>
+        <p>No hay conexión con la base (${esc(r.error)}).<br>Para no pisar nada de lo que ya está guardado, la planilla ${pStr(Tn.num)} no se abre hasta poder leerla.</p>
+        <div class="modal-btns">
+          <button class="btn" onclick="cancelarCarga()">Volver</button>
+          <button class="btn btn-primary" onclick="reintentarCarga()"><i class="ti ti-refresh"></i> Reintentar</button>
+        </div>
+      </div></div>`;
+    return false;
+  }
+  _reintento = null;
+  document.getElementById('modal').innerHTML='';
   showScreen('operador');
   renderOperador();
+  pintarEstadoGuardado(hayGuardadosPendientes() ? 'guardando' : 'nada');
+  // Avisos de lo que se resolvió solo al abrir
+  const alDia = (r.inicialesAlDia||[]).filter(x=>x.de!=null);
+  if(r.recuperado || alDia.length) guardarDraft();
+  if(r.recuperado) toast('Recuperé lo que habías cargado y no se había llegado a guardar','success');
+  else if(alDia.length) toast(`Actualicé el Inicial de ${alDia.length} pico${alDia.length>1?'s':''} con el cierre de la planilla ${pStr(alDia[0].planilla)}`,'success');
+  if(r.elegir) ofrecerEspejo(r.elegir);
+  // Borradores sueltos de planillas que ya están cerradas: se limpian por detrás
+  if(r.superados && r.superados.length) limpiarBorradoresSuperados(r.superados);
+  return true;
+}
+// Un borrador de una planilla que YA está cerrada no sirve para nada (manda el cierre).
+// Puede quedar si el cierre entró pero se cortó la conexión antes de limpiarlo. Cada vez
+// que se abre una planilla se barren los que hayan quedado. La excepción es el borrador de
+// una reapertura en marcha (lleva la marca 'reabierto'): ese no se toca.
+async function limpiarBorradoresSuperados(claves){
+  try{
+    const r = await fbActualizar('draftActual', (d)=>{
+      if(!d || typeof d!=='object') return fbCancelar({});
+      let n = 0;
+      const haceRato = ahoraReal() - 10*60*1000;
+      claves.forEach(k=>{ if(d[k] && typeof d[k]==='object' && !d[k].reabierto && typeof d[k].ts==='number' && d[k].ts < haceRato){ delete d[k]; n++; } });
+      return n ? d : fbCancelar({});
+    });
+    if(r.ok) claves.forEach(k=>{ _huellaBorr[k] = null; });
+  }catch(e){ console.warn('limpiarBorradoresSuperados:', e); }
+}
+function reintentarCarga(){ const f=_reintento; if(f) return f(); }
+function cancelarCarga(){
+  _reintento = null;
+  document.getElementById('modal').innerHTML='';
+  if(!_estadoDe && currentUser && currentUser.role!=='admin') doLogout();   // no llegó a abrir ninguna planilla
+}
+// Quedaron datos sin guardar en esta computadora Y la planilla cambió en la base: decide la persona.
+function ofrecerEspejo(esp){
+  window._espejoOfrecido = esp;
+  document.getElementById('modal').innerHTML = `
+    <div class="modal-overlay"><div class="modal" style="max-width:520px">
+      <h2><i class="ti ti-device-floppy"></i> Hay datos sin guardar en esta computadora</h2>
+      <p style="text-align:left">En esta computadora quedó cargada una versión de la planilla ${pStr(T.num)} que no llegó a guardarse${esp.cuando?` (de las ${hhmmAR(esp.cuando)} hs)`:''}, y después la planilla se modificó desde otro lado.<br><br>Lo que ves ahora es <strong>lo que está guardado</strong>. ¿Con cuál seguís?</p>
+      <div class="modal-btns" style="flex-wrap:wrap">
+        <button class="btn btn-primary" onclick="descartarEspejo()">Seguir con lo guardado</button>
+        <button class="btn" onclick="usarEspejo()">Recuperar lo de esta computadora</button>
+      </div>
+    </div></div>`;
+}
+function descartarEspejo(){ if(_estadoDe) borrarEspejo(_estadoDe); window._espejoOfrecido=null; document.getElementById('modal').innerHTML=''; }
+function usarEspejo(){
+  const esp = window._espejoOfrecido; window._espejoOfrecido=null;
+  document.getElementById('modal').innerHTML='';
+  if(!esp || !_estadoDe) return;
+  let b; try{ b = JSON.parse(esp.fotoTxt); }catch(e){ borrarEspejo(_estadoDe); return; }
+  mediciones = normalizarMediciones(b.mediciones);
+  pagos = (b.pagos && typeof b.pagos==='object') ? b.pagos : pagosVacios();
+  cuentaCorriente = Array.isArray(b.cuentaCorriente) ? b.cuentaCorriente.filter(r=>r && typeof r==='object') : [];
+  if(b.precios && typeof b.precios==='object'){ precios = {}; PRODUCTOS.forEach(p=>precios[p] = Number(b.precios[p])||0); }
+  normalizarPagos(false); syncCuentaCorriente();
+  renderOperador();
+  guardarDraft();
+  toast('Recuperé lo que estaba en esta computadora','success');
+}
+
+// ═══ Admin: abrir cualquier planilla (desde el 10/7) para cargar, editar o reabrir ═══
+async function abrirPlanillaAdmin(fk, ti){
+  document.getElementById('op-user-badge').textContent = currentUser.name+' · Admin';
+  return abrirPlanilla(armarTurno(fk, ti));
 }
 async function volverAlPanel(){
   document.getElementById('adm-mode-banner').innerHTML='';
+  _estadoDe = null;          // la planilla sale de pantalla: desde acá no se guarda nada más con sus datos
   T = turnoActual();
-  await cargarEstadoTurno();
   showScreen('admin');
-  renderAdmContent();
+  await renderAdmContent();
 }
 async function reabrirDesdeOperador(){
-  await confirmarReabrir(`T${T.num}`);
-  await cargarEstadoTurno();
-  renderOperador();
+  const Tn = T;
+  const ok = await confirmarReabrir(`T${Tn.num}`, true);
+  if(ok) await abrirPlanilla(armarTurno(Tn.fk, Tn.ti));
 }
 
+// Selector de turno durante la ventana de cambio (5:45-7:15 / 13:45-15:15 / 21:45-23:15)
 function mostrarSelectorTurno(v){
-  showScreen('operador');
   document.getElementById('modal').innerHTML = `
     <div class="modal-overlay">
       <div class="modal" style="max-width:460px">
@@ -760,11 +1266,8 @@ function mostrarSelectorTurno(v){
     </div>`;
 }
 async function seleccionarTurno(fk, ti){
-  T = armarTurno(fk, ti);
   document.getElementById('modal').innerHTML='';
-  await cargarEstadoTurno();
-  showScreen('operador');
-  renderOperador();
+  return abrirPlanilla(armarTurno(fk, ti));
 }
 function reabrirSelector(){
   const v = ventanaCambio();
@@ -774,88 +1277,211 @@ function reabrirSelector(){
 async function doLogin(){
   const uid=document.getElementById('sel-user').value;
   const pass=document.getElementById('inp-pass').value;
-  if(!uid||!pass){document.getElementById('login-msg').innerHTML='<div class="alert alert-danger"><i class="ti ti-alert-circle"></i> Completá todos los campos.</div>';return;}
-  document.getElementById('login-msg').innerHTML='<div class="alert alert-info"><i class="ti ti-refresh"></i> Verificando...</div>';
+  const msg=document.getElementById('login-msg');
+  if(!uid||!pass){msg.innerHTML='<div class="alert alert-danger"><i class="ti ti-alert-circle"></i> Completá todos los campos.</div>';return;}
+  msg.innerHTML='<div class="alert alert-info"><i class="ti ti-refresh"></i> Verificando...</div>';
+  const sinConexion = '<div class="alert alert-danger"><i class="ti ti-wifi-off"></i><span>No hay conexión con la base, así que no se puede verificar el ingreso. Revisá internet y probá de nuevo.</span></div>';
 
-  const [fbPasses, fbBloqueados] = await Promise.all([
-    fbLoad('passes', FB_BASE_NOCHERO), // misma fuente de contraseñas que Stock Nochero
-    fbLoad('bloqueados')
+  const [rp, rb, rv] = await Promise.all([
+    fbLeer('passes', FB_BASE_NOCHERO), // misma fuente de contraseñas que Stock Nochero
+    fbLeer('bloqueados'),
+    fbLeer('version')
   ]);
-  const passes = fbPasses || {};
-  bloqueados = fbBloqueados || bloqueados;
+  // Si no se pudieron leer, NO se cae a las contraseñas de fábrica ni se da la real por incorrecta
+  if(!rp.ok || !rb.ok){ msg.innerHTML = sinConexion; return; }
+  const passes = (rp.datos && typeof rp.datos==='object') ? rp.datos : {};
+  bloqueados = (rb.datos && typeof rb.datos==='object') ? rb.datos : {};
+  // Freno de emergencia: la base puede decir "por debajo de tal versión, no se usa más"
+  if(rv.ok && rv.datos && rv.datos.minima && compararVersion(APP_VERSION, rv.datos.minima) < 0){
+    const recargando = await buscarActualizacion(true);
+    msg.innerHTML = '<div class="alert alert-danger"><i class="ti ti-download"></i><span>Esta pantalla quedó desactualizada.'+(recargando?' Actualizando…':'')+' Si no se actualiza sola, cerrá la pestaña y volvé a abrir la plataforma (o apretá Ctrl + F5).</span></div>';
+    return;
+  }
 
   const user = USERS.find(u=>u.id===uid && (passes[u.id]||u.pass)===pass);
-  if(!user){document.getElementById('login-msg').innerHTML='<div class="alert alert-danger"><i class="ti ti-alert-circle"></i> Usuario o contraseña incorrectos.</div>';return;}
-  if(bloqueados[uid]){document.getElementById('login-msg').innerHTML='<div class="alert alert-danger" style="font-size:15px;font-weight:700;justify-content:center;padding:1rem"><i class="ti ti-ban"></i> NO AUTORIZADO</div>';return;}
-
-  currentUser=user;
-  document.getElementById('inp-pass').value='';
-  document.getElementById('login-msg').innerHTML='';
+  if(!user){msg.innerHTML='<div class="alert alert-danger"><i class="ti ti-alert-circle"></i> Usuario o contraseña incorrectos.</div>';return;}
+  if(bloqueados[uid]){msg.innerHTML='<div class="alert alert-danger" style="font-size:15px;font-weight:700;justify-content:center;padding:1rem"><i class="ti ti-ban"></i> NO AUTORIZADO</div>';return;}
 
   if(user.role==='admin'){
+    currentUser=user;
+    document.getElementById('inp-pass').value='';
+    msg.innerHTML='';
     T = turnoActual();
-    await cargarEstadoTurno();
+    _estadoDe = null;
     document.getElementById('adm-user-badge').textContent=user.name+' · Admin';
     showScreen('admin'); showAdm('resumen', document.querySelector('.tab'));
-  } else {
-    document.getElementById('op-user-badge').textContent=user.name+' · '+user.cargo;
-    const v = ventanaCambio();
-    if(v){
-      const cerradosHoy = await fbLoad('turnosCerrados') || {};
-      if(!cerradosHoy[`T${v.saliente.num}`]){
-        mostrarSelectorTurno(v); // conviven dos planillas: el empleado elige
-        return;
-      }
-      T = v.entrante; // el saliente ya está cerrado: directo al turno que arranca
-    } else {
-      T = turnoActual();
-    }
-    await cargarEstadoTurno();
-    showScreen('operador');
-    renderOperador();
+    pintarAvisoVersion();
+    return;
   }
+  const v = ventanaCambio();
+  let saliente = false;
+  if(v){
+    const rc = await fbLeer('turnosCerrados');
+    if(!rc.ok){ msg.innerHTML = sinConexion; return; }
+    saliente = !(rc.datos||{})[`T${v.saliente.num}`];
+  }
+  currentUser=user;
+  document.getElementById('inp-pass').value='';
+  msg.innerHTML='';
+  document.getElementById('op-user-badge').textContent=user.name+' · '+user.cargo;
+  pintarAvisoVersion();
+  if(v && saliente){ mostrarSelectorTurno(v); return; }   // conviven dos planillas: el empleado elige
+  await abrirPlanilla(v ? v.entrante : turnoActual());      // en relevo con la saliente ya cerrada: directo a la que arranca
 }
-function doLogout(){currentUser=null;showScreen('login');}
+function doLogout(){
+  currentUser=null;
+  _estadoDe=null;
+  _reintento=null;
+  document.getElementById('modal').innerHTML='';
+  showScreen('login');
+  pintarLoginInfo();
+  pintarAvisoVersion();
+  // Buen momento para actualizarse: no hay nada a medio cargar
+  buscarActualizacion(true);
+}
 
 // ═══════════════════════════════════════════════════
 // CARGA / GUARDADO DE ESTADO
 // ═══════════════════════════════════════════════════
-async function cargarEstadoTurno(){
-  const [cerrados, draft, preciosGuardados, kerosenoEstado] = await Promise.all([
-    fbLoad('turnosCerrados'), fbLoad('draftActual'), fbLoad('precios'), fbLoad('kerosenoEstado')
+let _estadoDe = null;          // de qué planilla son los datos que hay en pantalla ('T19751'); null = ninguna abierta
+let _huellaBorr = {};          // planilla -> el borrador tal como está en la base según ESTA pantalla (texto), o null si no hay
+let _huellasEnviadas = {};     // planilla -> borradores enviados cuyo resultado no se llegó a saber
+let _cerradosAca = {};         // planilla -> true si figura cerrada: no se le guardan más borradores
+let _colaBorr = {};            // planilla -> {fotoTxt}: la última foto pendiente de subir
+let _guardandoBorr = false;
+let _promesaCola = Promise.resolve();
+
+function copia(x){ return JSON.parse(JSON.stringify(x)); }
+// ¿Se vendía kerosene cuando se cerró ese turno? (un turno cerrado se muestra tal cual quedó)
+function turnoTeniaKerosene(c){
+  if(typeof c.kerosene==='boolean') return c.kerosene;
+  const pp = (Array.isArray(c.porProducto)?c.porProducto:[]).find(p=>p && p.producto==='Kerosene');
+  if(pp && (pp.litros>0 || pp.importe>0)) return true;
+  return Number((c.precios||{}).Kerosene)>0 && (Array.isArray(c.mediciones)?c.mediciones:[]).some(m=>m && m.producto==='Kerosene' && m.inicial!=null && m.final!=null);
+}
+// La planilla "vigente" es la del turno en curso o la que acaba de terminar. Solo esas
+// definen los precios actuales de la estación.
+function esPlanillaVigente(){
+  const actual = turnoActual().num;
+  return T.num!=null && actual!=null && T.num >= actual-1;
+}
+async function buscarEnArchivo(key, fk){
+  try{
+    const meses = await mesesArchivados();
+    const m = String(fk).slice(0,7).replace('-','_');
+    if(!meses.includes(m)) return {ok:true, turno:null};
+    const a = await cargarArchivoMes('turnosCerrados_'+m);
+    return {ok:true, turno:(a && a[key] && typeof a[key]==='object') ? a[key] : null};
+  }catch(e){ return {ok:false, error:msgError(e)}; }
+}
+
+// ═══ Copia local del borrador ═══
+// Cada cambio queda también en ESTA computadora antes de salir hacia la base. Si se corta
+// internet, se apaga la PC o alguien recarga la página, lo cargado no se pierde: la próxima
+// vez que se abre esa planilla acá, se recupera y se sube.
+const ESPEJO = 'ccierre_borrador_';
+// 'base' es el borrador que había en la base cuando se hizo el cambio; 'enviadas' son
+// guardados de esta misma pantalla que salieron pero cuya respuesta no llegó (pueden haber
+// entrado). Con eso, al volver, se reconoce si lo que hay en la base es "lo mío de antes".
+function guardarEspejo(key, fotoTxt){
+  try{ localStorage.setItem(ESPEJO+key, JSON.stringify({fotoTxt, base:(key in _huellaBorr) ? _huellaBorr[key] : null, enviadas:(_huellasEnviadas[key]||[]).slice(-5), cuando:ahoraReal()})); }catch(e){}
+}
+function leerEspejo(key){ try{ const v = localStorage.getItem(ESPEJO+key); return v ? JSON.parse(v) : null; }catch(e){ return null; } }
+function borrarEspejo(key){ try{ localStorage.removeItem(ESPEJO+key); }catch(e){} }
+function limpiarEspejosViejos(){
+  try{
+    const actual = turnoActual().num; if(actual==null) return;
+    const viejas = [];
+    for(let i=0;i<localStorage.length;i++){
+      const k = localStorage.key(i);
+      if(k && k.indexOf(ESPEJO)===0){ const n = parseInt(k.slice(ESPEJO.length+1),10); if(!isNaN(n) && n < actual-90) viejas.push(k); }
+    }
+    viejas.forEach(k=>localStorage.removeItem(k));
+  }catch(e){}
+}
+
+// Carga TODO lo necesario para mostrar la planilla Tn. Devuelve {ok:false, error} si algo no
+// se pudo leer, y en ese caso NO cambia nada de lo que hay en pantalla.
+async function cargarEstadoTurno(Tn){
+  Tn = Tn || T;
+  const key = `T${Tn.num}`;
+  const [rc, rd, rp, rk] = await Promise.all([
+    fbLeer('turnosCerrados'), fbLeer('draftActual'), fbLeer('precios'), fbLeer('kerosenoEstado')
   ]);
-  turnosCerrados = cerrados || {};
+  const mal = [rc, rd, rp, rk].find(r=>!r.ok);
+  if(mal) return {ok:false, error:mal.error};
+  const esMapa = (x)=> x && typeof x==='object' && !Array.isArray(x);
+  const cerrados = esMapa(rc.datos) ? rc.datos : {};
+  const draft = esMapa(rd.datos) ? rd.datos : {};
+  let cerrado = esMapa(cerrados[key]) ? cerrados[key] : null;
+  let enArchivo = false;
+  const actual = turnoActual().num;
+  if(!cerrado && Tn.num!=null && actual!=null && Tn.num < actual - TURNOS_SIEMPRE_EN_VIVO){
+    // Planilla vieja que no está en el documento principal: puede estar cerrada y archivada
+    const ra = await buscarEnArchivo(key, Tn.fk);
+    if(!ra.ok) return {ok:false, error:ra.error};
+    if(ra.turno){ cerrado = ra.turno; enArchivo = true; }
+  }
+
+  // ── Desde acá no hay más lecturas: o cambia todo junto, o no cambió nada ──
+  const res = {ok:true, recuperado:false, elegir:null, inicialesAlDia:[], superados:[]};
+  // Borradores que quedaron de planillas ya cerradas. Solo los que consta que son viejos
+  // (más de 10 minutos): uno recién escrito puede ser de una reapertura que está en marcha.
+  const haceRato = ahoraReal() - 10*60*1000;
+  res.superados = Object.keys(draft).filter(k => /^T\d+$/.test(k) && esMapa(cerrados[k]) && esMapa(draft[k]) && !draft[k].reabierto
+                                                 && typeof draft[k].ts==='number' && draft[k].ts < haceRato);
+  T = Tn;
+  _estadoDe = key;
+  turnosCerrados = enArchivo ? Object.assign({}, cerrados, {[key]:cerrado}) : cerrados;
   // Nos quedamos SOLO con los combustibles vigentes: un producto que dejó de existir
   // (el viejo "Nafta Super C", por ejemplo) no se arrastra más de turno en turno.
-  if(preciosGuardados){ precios = {}; PRODUCTOS.forEach(p=>precios[p]=Number(preciosGuardados[p])||0); }
-  else PRODUCTOS.forEach(p=>precios[p]=precios[p]||0);
-  kerosenoActivo = !!(kerosenoEstado && kerosenoEstado.activo);
+  const vigentes = {}; PRODUCTOS.forEach(p=>vigentes[p] = Number((rp.datos||{})[p])||0);
+  kerosenoActivo = !!(rk.datos && rk.datos.activo);
+  const remotoTxt = (draft[key]!==undefined) ? JSON.stringify(draft[key]) : null;
+  _huellaBorr[key] = remotoTxt;
+  _huellasEnviadas[key] = [];
 
-  const key=`T${T.num}`;
-  if(turnosCerrados[key]){
-    // el turno ya fue cerrado por otro usuario
-    const tc = turnosCerrados[key] || {};
-    mediciones = normalizarMediciones(tc.mediciones);
-    pagos = (tc.pagos && typeof tc.pagos==='object') ? tc.pagos : pagosVacios();
-    cuentaCorriente = Array.isArray(tc.cuentaCorriente) ? tc.cuentaCorriente : [];
-  } else if(draft && draft[key]){
-    mediciones = normalizarMediciones(draft[key].mediciones);
-    pagos = (draft[key].pagos && typeof draft[key].pagos==='object') ? draft[key].pagos : pagosVacios();
-    cuentaCorriente = draft[key].cuentaCorriente || [];
-    if(draft[key].precios) precios = draft[key].precios;
+  if(cerrado){
+    _cerradosAca[key] = true;
+    borrarEspejo(key);
+    mediciones = normalizarMediciones(cerrado.mediciones);
+    pagos = esMapa(cerrado.pagos) ? copia(cerrado.pagos) : pagosVacios();
+    cuentaCorriente = Array.isArray(cerrado.cuentaCorriente) ? copia(cerrado.cuentaCorriente).filter(r=>r && typeof r==='object') : [];
+    // Un turno cerrado se muestra con SUS precios (no con los de hoy) y con el kerosene como estaba
+    precios = {}; PRODUCTOS.forEach(p=>precios[p] = Number((cerrado.precios||{})[p])||0);
+    kerosenoActivo = turnoTeniaKerosene(cerrado);
   } else {
-    mediciones = mediicionesVacias();
-    // Heredar lecturas: el Inicial de cada pico arranca con el Final del último turno cerrado.
+    delete _cerradosAca[key];
+    let b = draft[key];
+    // ¿Quedó algo cargado en esta computadora que no llegó a la base?
+    const esp = leerEspejo(key);
+    if(esp && typeof esp.fotoTxt==='string'){
+      if(esp.fotoTxt===remotoTxt) borrarEspejo(key);                    // sí se había guardado
+      else if((esp.base||null)===remotoTxt || (Array.isArray(esp.enviadas) && remotoTxt!==null && esp.enviadas.indexOf(remotoTxt)>=0)){   // lo de acá es la continuación de lo guardado: se recupera
+        try{ b = JSON.parse(esp.fotoTxt); res.recuperado = true; }catch(e){ borrarEspejo(key); }
+      } else res.elegir = esp;                                          // la base cambió por otro lado: decide la persona
+    }
+    if(esMapa(b)){
+      mediciones = normalizarMediciones(b.mediciones);
+      pagos = esMapa(b.pagos) ? b.pagos : pagosVacios();
+      cuentaCorriente = Array.isArray(b.cuentaCorriente) ? b.cuentaCorriente.filter(r=>r && typeof r==='object') : [];
+      const pb = esMapa(b.precios) ? b.precios : vigentes;
+      precios = {}; PRODUCTOS.forEach(p=>precios[p] = Number(pb[p])||0);
+    } else {
+      // Turno virgen: los medios de pago arrancan SIEMPRE en blanco (no se heredan del turno anterior)
+      mediciones = mediicionesVacias();
+      pagos = pagosVacios();
+      cuentaCorriente = [];
+      precios = vigentes;
+      // Una planilla vieja que se carga después arranca con los precios de su época (los
+      // del cierre anterior más cercano), no con los de hoy.
+      if(!esPlanillaVigente()) PRODUCTOS.forEach(p=>{ const pv = buscarPrecioTurnoAnterior(p); if(pv) precios[p] = pv.valor; });
+    }
+    // Heredar lecturas: el Inicial de cada pico es el Final del último turno cerrado.
     // Editable igual, por si el aforador real difiere (la advertencia de continuidad sigue vigilando).
-    mediciones.forEach(m=>{
-      const prev = buscarFinalTurnoAnterior(m.pico);
-      if(prev) m.inicial = prev.valor;
-    });
-    // Turno virgen: los medios de pago arrancan SIEMPRE en blanco (no se heredan del turno anterior)
-    pagos = pagosVacios();
-    cuentaCorriente = [];
+    res.inicialesAlDia = ponerAlDiaIniciales();
   }
-  normalizarPagos(!!turnosCerrados[key]);
+  normalizarPagos(!!cerrado);
   // El formulario de cuenta corriente arranca limpio en cada turno: el cliente solo
   // se conserva entre ítems del MISMO turno, nunca se arrastra de un turno a otro.
   ccClienteVal = '';
@@ -863,18 +1489,138 @@ async function cargarEstadoTurno(){
   ccManualAbierto = false;
   ccAvisoIgnorado = '';
   syncCuentaCorriente();
+  return res;
 }
 
-async function guardarDraft(){
-  const key=`T${T.num}`;
-  const draft = await fbLoad('draftActual') || {};
-  draft[key] = {mediciones, pagos, precios, cuentaCorriente, user:currentUser?.name, fecha:T.fecha, turno:T.nombre};
-  await fbSave('draftActual', draft);
+// ═══ Guardado del borrador ═══
+// Cada vez que el empleado toca algo se saca una FOTO de la planilla en ese instante, con
+// el número de planilla al que pertenece, y esa foto es lo que se sube. Las fotos se suben
+// de a una y en orden; si llega una más nueva antes de subir la anterior, la reemplaza.
+function guardarDraft(){
+  const key = _estadoDe;
+  if(!key || !currentUser || T.num==null || `T${T.num}`!==key) return _promesaCola;
+  if(_cerradosAca[key] || turnosCerrados[key]) return _promesaCola;      // una planilla cerrada no se toca
+  let fotoTxt;
+  try{ fotoTxt = JSON.stringify({mediciones, pagos, precios, cuentaCorriente, user:currentUser.name, fecha:T.fecha, turno:T.nombre, fk:T.fk, ts:ahoraReal(), ses:SESION}); }
+  catch(e){ console.warn('guardarDraft:', e); return _promesaCola; }
+  _colaBorr[key] = {fotoTxt};
+  guardarEspejo(key, fotoTxt);
+  if(_estadoGuardado!=='sin-guardar') pintarEstadoGuardado('guardando');
+  return procesarColaBorradores();
+}
+function procesarColaBorradores(){
+  if(_guardandoBorr) return _promesaCola;
+  _guardandoBorr = true;
+  _promesaCola = (async()=>{
+    let fallos = 0;
+    try{
+      for(;;){
+        const key = Object.keys(_colaBorr)[0];
+        if(!key) break;
+        const item = _colaBorr[key];
+        const r = await subirBorrador(key, item.fotoTxt);
+        if(r.ok || r.descartar){
+          if(_colaBorr[key]===item) delete _colaBorr[key];
+          fallos = 0;
+        } else if(r.conflicto){
+          delete _colaBorr[key];
+          await resolverConflictoBorrador(key);
+        } else {
+          // No se pudo subir: queda pendiente (y en la copia local) y se reintenta solo
+          fallos++;
+          pintarEstadoGuardado('sin-guardar');
+          await dormir(Math.min(15000, 2000*fallos));
+        }
+      }
+    } catch(e){ console.warn('cola de borradores:', e); }
+    finally { _guardandoBorr = false; }
+    if(!Object.keys(_colaBorr).length) pintarEstadoGuardado('ok');
+  })();
+  return _promesaCola;
+}
+// Espera (hasta un tope) a que termine de subir lo pendiente. No falla nunca.
+async function vaciarColaBorradores(maxMs){
+  if(!hayGuardadosPendientes()) return true;
+  await Promise.race([_promesaCola.catch(()=>{}), new Promise(r=>setTimeout(r, maxMs||4000))]);
+  return !hayGuardadosPendientes();
+}
+async function subirBorrador(key, fotoTxt){
+  let foto;
+  try{ foto = JSON.parse(fotoTxt); }catch(e){ return {ok:false, descartar:true}; }
+  const r = await fbActualizar('draftActual', (d)=>{
+    d = (d && typeof d==='object' && !Array.isArray(d)) ? d : {};
+    if(_cerradosAca[key]) return fbCancelar({descartar:true});
+    // La escritura solo entra si el borrador que hay en la base es el que ESTA pantalla
+    // conoce. Si otra pantalla lo cambió (o lo borró porque cerró el turno), no se pisa.
+    const remotoTxt = (d[key]!==undefined) ? JSON.stringify(d[key]) : null;
+    const conocido = (key in _huellaBorr) ? _huellaBorr[key] : null;
+    const esMio = remotoTxt===conocido || remotoTxt===fotoTxt || (_huellasEnviadas[key]||[]).indexOf(remotoTxt)>=0
+               || (d[key] && d[key].ses===SESION);
+    if(!esMio) return fbCancelar({conflicto:true});
+    d[key] = foto;
+    return d;
+  });
+  if(r.ok){
+    _huellaBorr[key] = fotoTxt; _huellasEnviadas[key] = [];
+    const e = leerEspejo(key); if(e && e.fotoTxt===fotoTxt) borrarEspejo(key);
+    return {ok:true};
+  }
+  if(r.cancelado) return r.conflicto ? {ok:false, conflicto:true} : {ok:false, descartar:true};
+  if(r.incierto){
+    // No se sabe si entró: se anota (en memoria y en la copia local) para reconocerlo después
+    _huellasEnviadas[key] = (_huellasEnviadas[key] || []).concat([fotoTxt]).slice(-5);
+    const e = leerEspejo(key);
+    if(e){ e.enviadas = _huellasEnviadas[key]; try{ localStorage.setItem(ESPEJO+key, JSON.stringify(e)); }catch(_){} }
+  }
+  return {ok:false, error:r.error};
+}
+// Otra pantalla modificó esta misma planilla: se carga lo último y se avisa. Lo que esta
+// pantalla tenía sin subir (lo último que se tocó) se descarta, porque estaba hecho sobre
+// una versión que ya no es la que vale.
+async function resolverConflictoBorrador(key){
+  borrarEspejo(key);
+  if(_estadoDe!==key || !currentUser) return;      // esa planilla ya no está en pantalla
+  const Tn = T;
+  const r = await cargarEstadoTurno(Tn);
+  if(_estadoDe!==key || !currentUser) return;
+  if(!r.ok){
+    _reintento = ()=>abrirPlanilla(Tn);
+    document.getElementById('modal').innerHTML = `
+      <div class="modal-overlay"><div class="modal" style="max-width:480px">
+        <h2 style="color:#A32D2D"><i class="ti ti-wifi-off"></i> Hay que volver a cargar la planilla</h2>
+        <p>La planilla ${pStr(Tn.num)} se modificó desde otra pantalla y no se pudo leer la última versión (${esc(r.error)}).</p>
+        <div class="modal-btns"><button class="btn btn-primary" onclick="reintentarCarga()"><i class="ti ti-refresh"></i> Reintentar</button></div>
+      </div></div>`;
+    return;
+  }
+  renderOperador();
+  const c = turnosCerrados[key];
+  document.getElementById('modal').innerHTML = `
+    <div class="modal-overlay"><div class="modal" style="max-width:500px">
+      <h2><i class="ti ti-devices"></i> ${c ? 'Esta planilla ya fue cerrada' : 'Esta planilla se modificó desde otra pantalla'}</h2>
+      <p style="text-align:left">${c
+        ? `La planilla ${pStr(Tn.num)} fue cerrada por <strong>${esc(c.cerradoPor)}</strong> desde otra pantalla. Ya no se puede modificar desde acá.`
+        : `Alguien guardó cambios en la planilla ${pStr(Tn.num)} desde otra computadora o celular. Para no pisarlos, se cargó la última versión.<br><br><strong>Revisá lo último que escribiste: puede que tengas que cargarlo de nuevo.</strong>`}</p>
+      <div class="modal-btns"><button class="btn btn-primary" onclick="document.getElementById('modal').innerHTML=''">Entendido</button></div>
+    </div></div>`;
+}
+// Cartelito de estado: que se vea si lo cargado ya está a salvo o todavía no.
+let _estadoGuardado = 'nada';
+function pintarEstadoGuardado(tipo){
+  _estadoGuardado = tipo;
+  const el = document.getElementById('estado-guardado');
+  if(!el) return;
+  if(tipo==='ok'){ el.className='eg eg-ok'; el.innerHTML='<i class="ti ti-cloud-check"></i> Guardado · '+ahoraAR().hhmm; el.style.display='flex'; }
+  else if(tipo==='guardando'){ el.className='eg eg-guardando'; el.innerHTML='<i class="ti ti-refresh"></i> Guardando…'; el.style.display='flex'; }
+  else if(tipo==='sin-guardar'){ el.className='eg eg-mal'; el.innerHTML='<i class="ti ti-wifi-off" style="font-size:20px"></i><span><strong>SIN CONEXIÓN — lo último que cargaste todavía no se guardó en la base.</strong><br>Quedó a salvo en esta computadora y se sube solo cuando vuelva internet. No cierres esta ventana.</span>'; el.style.display='flex'; }
+  else { el.style.display='none'; el.innerHTML=''; }
 }
 
+function soloProductos(o){ const r={}; PRODUCTOS.forEach(p=>r[p]=Number((o||{})[p])||0); return r; }
 async function guardarPrecios(){
-  await fbSave('precios', precios);
-  toast('✓ Precios guardados','success');
+  if(!esPlanillaVigente() || turnosCerrados[`T${T.num}`]){ toast('Los precios de una planilla vieja o ya cerrada no cambian los precios actuales de la estación','error'); return; }
+  const r = await fbGuardar('precios', soloProductos(precios));
+  if(r.ok) toast('✓ Precios guardados','success'); else toast('No se pudieron guardar los precios: '+r.error,'error');
 }
 
 // Formato de miles: $ + punto (ej. 1500 -> "1.500"). Reutilizable en cualquier campo NO de aforador.
@@ -923,8 +1669,10 @@ function formatearLitrosBlur(el){
 }
 
 async function toggleKeroseno(){
-  kerosenoActivo = !kerosenoActivo;
-  await fbSave('kerosenoEstado', {activo: kerosenoActivo});
+  const nuevo = !kerosenoActivo;
+  const r = await fbGuardar('kerosenoEstado', {activo: nuevo});
+  if(!r.ok){ toast('No se pudo cambiar el kerosene: '+r.error, 'error'); return; }
+  kerosenoActivo = nuevo;
   toast(kerosenoActivo ? '✓ Kerosene activado' : '✓ Kerosene desactivado', 'success');
   renderOperador();
 }
@@ -1406,10 +2154,31 @@ function renderCuentaCorriente(cerrado){
 // ═══════════════════════════════════════════════════
 // RENDER — OPERADOR
 // ═══════════════════════════════════════════════════
+// Si la planilla que está en pantalla es de un turno que ya terminó y sigue abierta, se
+// avisa bien visible: evita que el turno siguiente siga cargando en la planilla del anterior.
+function pintarAvisoTurnoViejo(){
+  const el = document.getElementById('aviso-turno-viejo');
+  if(!el) return;
+  let html = '';
+  try{
+    const esAdmin = currentUser && currentUser.role==='admin';
+    const actual = turnoActual().num;
+    if(currentUser && !esAdmin && _estadoDe && T.num!=null && actual!=null && T.num < actual
+       && !turnosCerrados[`T${T.num}`] && !ventanaCambio()){
+      html = `<div class="alert alert-warning" style="font-size:14px;font-weight:600"><i class="ti ti-alert-triangle" style="font-size:20px"></i><span>Esta planilla es del turno <strong>${T.nombre}</strong> del ${T.fecha}, que ya terminó y sigue sin cerrar. Si es tu turno, cerrala cuanto antes. Si sos del turno siguiente, <strong>salí y entrá con tu usuario</strong>: esta no es tu planilla.</span></div>`;
+    }
+  }catch(e){}
+  el.innerHTML = html;
+}
 function renderOperador(){
   if(!catalogoNocheroCargado && !catalogoNocheroCargando) cargarCatalogoNochero();
   const cerrado = !!turnosCerrados[`T${T.num}`];
   const esAdmin = currentUser?.role==='admin';
+  // Una planilla cerrada no se puede volver a cerrar; y los precios vigentes de la estación
+  // solo se guardan desde la planilla del turno en curso, nunca desde una vieja.
+  const bCerrar = document.getElementById('btn-cerrar-turno'); if(bCerrar) bCerrar.style.display = cerrado ? 'none' : '';
+  const bPrecios = document.getElementById('btn-guardar-precios'); if(bPrecios) bPrecios.style.display = (cerrado || !esPlanillaVigente()) ? 'none' : '';
+  pintarAvisoTurnoViejo();
   document.getElementById('adm-mode-banner').innerHTML = esAdmin ? `
     <div style="background:#185FA5;color:#fff;border-radius:10px;padding:10px 16px;margin-bottom:12px;display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
       <span style="font-weight:700;font-size:13.5px"><i class="ti ti-shield"></i> MODO ADMINISTRADOR — editando planilla ${pStr(T.num)} (${T.nombre} · ${T.fecha})</span>
@@ -1488,9 +2257,9 @@ function renderOperador(){
       if(!p) return;
       const m = mediciones.find(x=>x && x.pico===p.pico) || {inicial:null, final:null, id:`p${p.pico}`};
       const inactivo = esKeroseneGrupo && !kerosenoActivo;
-      const litros = (!inactivo && m.final!=null && m.inicial!=null) ? Math.max(0,(m.final-m.inicial)) : 0;
+      const litros = inactivo ? 0 : (litrosDePico(m) || 0);
       const filaClass = (i%2===1 ? 'fila-cara-par' : 'fila-cara-impar') + (inactivo ? ' fila-inactiva' : '');
-      const hayError = (!inactivo && m.inicial!=null && m.final!=null && m.final<m.inicial);
+      const hayError = (!inactivo && lecturaInvalida(m));
       const inicialClass = hayError ? 'campo-error' : (m.inicial!=null?'campo-cargado':'campo-vacio');
       const finalClass = hayError ? 'campo-error' : (m.final!=null?'campo-cargado':'campo-vacio');
       const disabledInput = cerrado || inactivo;
@@ -1523,14 +2292,61 @@ function buscarFinalTurnoAnterior(pico){
   while(n>=P0 && intentos<9){
     const c = turnosCerrados[`T${n}`];
     if(c){
-      const m = (c.mediciones||[]).find(x=>x.pico===pico);
+      const m = (Array.isArray(c.mediciones)?c.mediciones:[]).find(x=>x && x.pico===pico);
       if(m && m.final!=null) return {valor:m.final, planilla:n};
     }
     n--; intentos++;
   }
   return null;
 }
-const LITROS_SOSPECHOSOS = 10000; // umbral por pico por turno, ajustable
+// ¿Algún cierre anterior a 'antesDe' (hasta 9 planillas atrás) terminó este pico en 'valor'?
+function buscarFinalIgual(pico, valor, antesDe){
+  let n = antesDe-1, intentos=0;
+  while(n>=P0 && intentos<9){
+    const c = turnosCerrados[`T${n}`];
+    if(c){
+      const m = (c.mediciones||[]).find(x=>x && x.pico===pico);
+      if(m && m.final===valor) return true;
+    }
+    n--; intentos++;
+  }
+  return false;
+}
+// Los Iniciales siguen al cierre más reciente. Si esta planilla se abrió ANTES de que
+// cerrara la anterior (pasa en el relevo), heredó los Finales de una más vieja; cuando la
+// anterior cierra, esos Iniciales se ponen al día solos. Solo se tocan los que están vacíos
+// o los que coinciden con el Final de un cierre viejo: un Inicial que el empleado escribió
+// a mano con otro número no se cambia nunca (para eso está el aviso de continuidad).
+// Devuelve qué picos cambió: [{pico, de, a, planilla}]
+function ponerAlDiaIniciales(){
+  const cambiados = [];
+  PICOS.forEach(p=>{
+    if(p.producto==='Kerosene' && !kerosenoActivo) return;
+    const m = mediciones.find(x=>x && x.pico===p.pico);
+    if(!m) return;
+    const prev = buscarFinalTurnoAnterior(p.pico);
+    if(!prev || m.inicial===prev.valor) return;
+    if(m.inicial==null){ cambiados.push({pico:p.pico, de:null, a:prev.valor, planilla:prev.planilla}); m.inicial = prev.valor; return; }
+    if(buscarFinalIgual(p.pico, m.inicial, prev.planilla)){ cambiados.push({pico:p.pico, de:m.inicial, a:prev.valor, planilla:prev.planilla}); m.inicial = prev.valor; }
+  });
+  return cambiados;
+}
+
+// Los aforadores son contadores de 6 dígitos: después de 999.999 viene 000.000. Cuando un
+// pico da esa vuelta, el Final queda MENOR que el Inicial y sin embargo está bien.
+const TOPE_AFORADOR = 1000000;
+const LITROS_MAX_VUELTA = 20000;   // una vuelta solo se acepta si los litros que resultan son creíbles
+const LITROS_SOSPECHOSOS = 10000;  // umbral de aviso por pico por turno, ajustable
+const LITROS_IMPOSIBLES = 50000;   // ni con el surtidor abierto las 8 horas: es un error de tipeo seguro
+// Litros que despachó un pico. null si falta una lectura o si no tiene sentido.
+function litrosDePico(m){
+  if(!m || m.inicial==null || m.final==null) return null;
+  if(m.final >= m.inicial) return m.final - m.inicial;
+  const conVuelta = m.final + TOPE_AFORADOR - m.inicial;
+  return (conVuelta>0 && conVuelta<=LITROS_MAX_VUELTA) ? conVuelta : null;
+}
+function picoDioLaVuelta(m){ return !!m && m.inicial!=null && m.final!=null && m.final<m.inicial && litrosDePico(m)!=null; }
+function lecturaInvalida(m){ return !!m && m.inicial!=null && m.final!=null && m.final<m.inicial && litrosDePico(m)==null; }
 
 function detectarAdvertenciasMediciones(){
   const avisos=[];
@@ -1538,11 +2354,16 @@ function detectarAdvertenciasMediciones(){
     if(p.producto==='Kerosene' && !kerosenoActivo) return; // inactivo, no genera avisos
     const m = mediciones.find(x=>x && x.pico===p.pico) || {inicial:null, final:null};
     if(m.inicial!=null && m.final!=null){
-      if(m.final < m.inicial){
+      if(lecturaInvalida(m)){
         avisos.push({tipo:'error', texto:`<strong>Pico ${p.pico}</strong> (${etiquetaPico(p.pico)}, Surtidor ${p.surtidor}): el Final (${m.final.toLocaleString('es-AR')}) es menor al Inicial (${m.inicial.toLocaleString('es-AR')}). El final nunca puede ser menor al inicial — a lo sumo igual, si no se vendió nada.`});
       } else {
-        const litros = m.final-m.inicial;
-        if(litros > LITROS_SOSPECHOSOS){
+        const litros = litrosDePico(m);
+        if(picoDioLaVuelta(m)){
+          avisos.push({tipo:'warning', texto:`<strong>Pico ${p.pico}</strong> (${etiquetaPico(p.pico)}): el aforador dio la vuelta (pasó de 999.999 a 000.000). Se toman <strong>${litros.toLocaleString('es-AR')} L</strong>. Si el aforador NO dio la vuelta, revisá las lecturas.`});
+        }
+        if(litros > LITROS_IMPOSIBLES){
+          avisos.push({tipo:'error', texto:`<strong>Pico ${p.pico}</strong> (${etiquetaPico(p.pico)}): ${litros.toLocaleString('es-AR')} L en un turno es imposible — hay un dígito mal en el Inicial o en el Final.`});
+        } else if(litros > LITROS_SOSPECHOSOS){
           avisos.push({tipo:'warning', texto:`<strong>Pico ${p.pico}</strong> (${etiquetaPico(p.pico)}): ${litros.toLocaleString('es-AR')} L vendidos en el turno es un valor muy alto — revisá que no falte o sobre un dígito.`});
         }
       }
@@ -1562,7 +2383,7 @@ function picosInvertidos(){
   return PICOS.filter(p=>{
     if(p.producto==='Kerosene' && !kerosenoActivo) return false;
     const m = mediciones.find(x=>x && x.pico===p.pico);
-    return m && m.inicial!=null && m.final!=null && m.final < m.inicial;
+    return lecturaInvalida(m);
   }).map(p=>p.pico);
 }
 function darVueltaLecturas(){
@@ -1665,27 +2486,89 @@ function actualizarPago(id, el){
   renderTotales();
 }
 
+// ═══════════════════════════════════════════════════
+// LO VENDIDO, POR TANQUE
+// Cada grupo de picos saca de un tanque. Super S (tanque 6) y Super C (tanque 4) son el
+// mismo combustible y van al mismo precio, pero lo vendido se informa POR SEPARADO: son dos
+// tanques, y lo que sale de cada uno es lo que después se compara con la telemedición.
+// ═══════════════════════════════════════════════════
+const ORDEN_TANQUES = ['T6','T4','T5','T3','T2','T1'];   // los dos Super primero, uno al lado del otro
+function lineasDeTanque(){ return ORDEN_TANQUES.map(t=>GRUPOS_PLANILLA.find(g=>g.tanque===t)).filter(Boolean); }
+// Lo que salió de cada tanque según unas lecturas y unos precios dados.
+function ventasPorTanqueDe(med, pre, conKerosene){
+  med = Array.isArray(med) ? med : [];
+  pre = (pre && typeof pre==='object') ? pre : {};
+  return lineasDeTanque().map(g=>{
+    let litros = 0, importe = 0;
+    if(g.producto!=='Kerosene' || conKerosene){
+      g.picos.forEach(n=>{
+        const m = med.find(x=>x && x.pico===n);
+        const l = litrosDePico(m) || 0;
+        // el precio es el del producto con que quedó guardada esa lectura; si no, el del grupo
+        const precio = Number(pre[m && m.producto]) || Number(pre[g.producto]) || 0;
+        litros += l; importe += l*precio;
+      });
+    }
+    return {tanque:g.tanque, etiqueta:g.etiqueta, producto:g.producto, litros, importe};
+  });
+}
+// Lo vendido por tanque en un turno CERRADO. Los turnos nuevos lo guardan al cerrar; en los
+// anteriores se calcula de sus propias lecturas y precios (que es de donde salió su total).
+function ventasPorTanque(c){
+  if(!c || typeof c!=='object') return [];
+  if(Array.isArray(c.porTanque) && c.porTanque.length){
+    return lineasDeTanque().map(g=>{
+      const x = c.porTanque.find(y=>y && y.tanque===g.tanque) || {};
+      return {tanque:g.tanque, etiqueta:g.etiqueta, producto:g.producto, litros:Number(x.litros)||0, importe:Number(x.importe)||0};
+    });
+  }
+  const med = Array.isArray(c.mediciones) ? c.mediciones : [];
+  if(med.some(m=>m && m.inicial!=null && m.final!=null)) return ventasPorTanqueDe(med, c.precios, turnoTeniaKerosene(c));
+  // Un turno sin lecturas (no debería existir): no se puede saber de qué tanque salió el
+  // Super, así que va en una línea aparte en vez de inventar un reparto.
+  const lineas = lineasDeTanque().map(g=>({tanque:g.tanque, etiqueta:g.etiqueta, producto:g.producto, litros:0, importe:0}));
+  const sinTanque = {tanque:'T6+T4', etiqueta:'Super (sin lecturas)', producto:'Nafta Super', litros:0, importe:0};
+  (Array.isArray(c.porProducto) ? c.porProducto : []).forEach(pp=>{
+    if(!pp || !pp.producto) return;
+    const esSuper = pp.producto==='Nafta Super' || pp.producto==='Nafta Super C';
+    const dest = esSuper ? sinTanque : lineas.find(l=>l.producto===pp.producto);
+    if(dest){ dest.litros += Number(pp.litros)||0; dest.importe += Number(pp.importe)||0; }
+  });
+  return (sinTanque.litros || sinTanque.importe) ? lineas.concat([sinTanque]) : lineas;
+}
+// Cómo se escribe una línea de tanque en una tabla: combustible + número de tanque
+function celdaTanque(p){
+  const color = PRODUCT_COLORS[p.producto]||'#6b7280';
+  return `<span class="producto-dot" style="background:${color}"></span><span style="font-weight:700;color:${color}">${esc(p.etiqueta)}</span> <span class="badge" style="background:#fff;color:${color};border:1px solid ${color}33;font-weight:700;margin-left:4px" title="Tanque ${esc(p.tanque)} en la telemedición">${esc(p.tanque)}</span>`;
+}
+function opcionesTanque(elegido){
+  return `<option value="Todos">Todos</option>` + lineasDeTanque().map(g=>`<option value="${g.tanque}" ${elegido===g.tanque?'selected':''}>${g.etiqueta} · ${g.tanque}</option>`).join('');
+}
+
 function calcularTotales(){
   const porProducto = PRODUCTOS.map(prod=>{
     if(prod==='Kerosene' && !kerosenoActivo) return {producto:prod, litros:0, importe:0};
-    const litros = mediciones.filter(m=>m.producto===prod)
-      .reduce((s,m)=> s + ((m.final!=null && m.inicial!=null) ? Math.max(0,m.final-m.inicial) : 0), 0);
+    const litros = mediciones.filter(m=>m && m.producto===prod)
+      .reduce((s,m)=> s + (litrosDePico(m) || 0), 0);
     const precio = precios[prod]||0;
     return {producto:prod, litros, importe: litros*precio};
   });
   const totalCombustibles = porProducto.reduce((s,p)=>s+p.importe,0);
   const totalPagos = MEDIOS_PAGO.reduce((s,m)=>s+(pagos[m.id]||0),0);
-  return {porProducto, totalCombustibles, totalPagos, diferencia: totalPagos - totalCombustibles - (pagos.ventaNochero||0)};
+  const porTanque = ventasPorTanqueDe(mediciones, precios, kerosenoActivo);
+  return {porProducto, porTanque, totalCombustibles, totalPagos, diferencia: totalPagos - totalCombustibles - (pagos.ventaNochero||0)};
 }
 
 function renderTotales(){
-  const cerrado = !!turnosCerrados[`T${T.num}`];
-  const {porProducto, totalCombustibles} = calcularTotales();
+  const turnoCerrado = turnosCerrados[`T${T.num}`];
+  const cerrado = !!turnoCerrado;
+  const calc = calcularTotales();
+  // Un turno cerrado muestra lo que quedó GUARDADO; uno abierto, lo que se va calculando.
+  const lineas = cerrado ? ventasPorTanque(turnoCerrado) : calc.porTanque;
+  const totalCombustibles = cerrado ? (Number(turnoCerrado.totalCombustibles)||0) : calc.totalCombustibles;
+  // Una línea por TANQUE: Super S (T6) y Super C (T4) van separados, no sumados
   document.getElementById('totales-wrap').innerHTML =
-    porProducto.map(p=>{
-      const color = PRODUCT_COLORS[p.producto]||'#6b7280';
-      return `<div class="total-line"><span><span class="producto-dot" style="background:${color}"></span><span style="font-weight:700;color:${color}">${nombreProducto(p.producto)}</span> <span style="color:#9ca3af">(${p.litros.toLocaleString('es-AR',{maximumFractionDigits:1})} L)</span></span><span style="font-weight:700;font-size:15px">$${p.importe.toLocaleString('es-AR',{maximumFractionDigits:0})}</span></div>`;
-    }).join('')
+    lineas.map(p=>`<div class="total-line"><span>${celdaTanque(p)} <span style="color:#9ca3af">(${p.litros.toLocaleString('es-AR',{maximumFractionDigits:1})} L)</span></span><span style="font-weight:700;font-size:15px">$${p.importe.toLocaleString('es-AR',{maximumFractionDigits:0})}</span></div>`).join('')
     + `<div class="total-line grand"><span>TOTAL COMBUSTIBLES</span><span>$${totalCombustibles.toLocaleString('es-AR',{maximumFractionDigits:0})}</span></div>`;
 
   // ═══ Cascada del cierre de caja ═══
@@ -1801,12 +2684,57 @@ function validarCierre(){
     if(p.producto==='Kerosene' && !kerosenoActivo) return; // excepción: inactivo
     const m = mediciones.find(x=>x && x.pico===p.pico) || {inicial:null, final:null};
     if(m.inicial==null || m.final==null) errores.push(`Falta cargar el Pico ${p.pico} — ${etiquetaPico(p.pico)} (Surtidor ${p.surtidor}, Cara ${p.cara})`);
-    else if(m.final < m.inicial) errores.push(`Pico ${p.pico} — ${etiquetaPico(p.pico)}: el Final no puede ser menor al Inicial`);
+    else if(lecturaInvalida(m)) errores.push(`Pico ${p.pico} — ${etiquetaPico(p.pico)}: el Final no puede ser menor al Inicial`);
+    else if(litrosDePico(m) > LITROS_IMPOSIBLES) errores.push(`Pico ${p.pico} — ${etiquetaPico(p.pico)}: ${litrosDePico(m).toLocaleString('es-AR')} litros en un turno es imposible; hay un dígito mal en el Inicial o en el Final`);
   });
   return errores;
 }
 
+// Cuando un cierre falla SIN saberse si llegó a entrar (se cortó justo al guardar), no se
+// deja seguir cargando a ciegas: se vuelve a leer la planilla. Si el cierre había entrado,
+// aparece cerrada; si no, sigue abierta con todo lo cargado.
+async function trasCierreFallido(incierto){
+  document.getElementById('modal').innerHTML='';
+  if(!incierto) return;
+  const Tn = T;
+  const abrio = await abrirPlanilla(Tn);
+  if(abrio && turnosCerrados[`T${Tn.num}`]) toast('El cierre SÍ había quedado guardado: la planilla '+pStr(Tn.num)+' está cerrada','success');
+}
+let _cerrando = false;       // hay un cierre en marcha: un segundo clic no hace nada
+let _tareasFondo = Promise.resolve();
+
 async function confirmarCierre(){
+  if(_cerrando) return;
+  const key = `T${T.num}`;
+  if(_estadoDe!==key){ toast('Volvé a abrir la planilla antes de cerrarla','error'); return; }
+  if(_cerradosAca[key] || turnosCerrados[key]){ toast('Esta planilla ya está cerrada','error'); return; }
+  // Se trae lo último de la base: puede que la planilla anterior haya cerrado recién (y haya
+  // que poner al día los Iniciales), o que esta misma ya la haya cerrado otra pantalla.
+  const rc = await fbLeer('turnosCerrados');
+  if(_estadoDe!==key) return;
+  if(!rc.ok){
+    document.getElementById('modal').innerHTML = `
+      <div class="modal-overlay"><div class="modal" style="max-width:480px">
+        <h2 style="color:#A32D2D"><i class="ti ti-wifi-off"></i> No hay conexión</h2>
+        <p>No se puede cerrar el turno ahora (${esc(rc.error)}). Lo que cargaste sigue a salvo. Probá de nuevo en un minuto.</p>
+        <div class="modal-btns">
+          <button class="btn" onclick="document.getElementById('modal').innerHTML=''">Cerrar</button>
+          <button class="btn btn-primary" onclick="confirmarCierre()"><i class="ti ti-refresh"></i> Reintentar</button>
+        </div>
+      </div></div>`;
+    return;
+  }
+  turnosCerrados = (rc.datos && typeof rc.datos==='object' && !Array.isArray(rc.datos)) ? rc.datos : {};
+  if(turnosCerrados[key]){
+    const quien = turnosCerrados[key].cerradoPor;
+    await abrirPlanilla(T);
+    toast(`Este turno ya fue cerrado por ${quien}. Se recargó la pantalla.`,'error');
+    return;
+  }
+  const alDia = ponerAlDiaIniciales();
+  if(alDia.length) guardarDraft();
+  renderOperador();
+
   const errores = validarCierre();
   if(errores.length){
     document.getElementById('modal').innerHTML = `
@@ -1819,16 +2747,24 @@ async function confirmarCierre(){
       </div>`;
     return;
   }
-  const {totalCombustibles, diferencia, porProducto} = calcularTotales();
+  const {totalCombustibles, diferencia} = calcularTotales();
   const totalNoEfectivo = MEDIOS_PAGO.filter(m=>m.id!=='efectivo').reduce((s,m)=>s+(pagos[m.id]||0),0);
   const efectivoEsperado = totalCombustibles - totalNoEfectivo;
   const avisoEfectivo = (pagos.efectivo==null || pagos.efectivo<=0)
     ? `<div style="background:#FCEBEB;color:#A32D2D;border-radius:8px;padding:10px 14px;margin-bottom:12px;font-size:13px;font-weight:700;text-align:left"><i class="ti ti-alert-triangle"></i> NO cargaste el Efectivo (contado a mano). Si cerrás así, va a quedar registrado un faltante por el total del efectivo esperado.</div>` : '';
+  // Lo que conviene mirar antes de confirmar, todo junto y a la vista
+  const paraRevisar = [];
+  if(alDia.length) paraRevisar.push(`Se actualizó el <strong>Inicial</strong> de ${alDia.length} pico${alDia.length>1?'s':''} (${alDia.map(x=>x.pico).join(', ')}) con el cierre de la planilla ${pStr(alDia[0].planilla)}, que cerró después de que abriste esta. Los totales de abajo ya lo tienen en cuenta.`);
+  if(T.num-1>=P0 && !turnosCerrados[`T${T.num-1}`]) paraRevisar.push(`La planilla anterior (${pStr(T.num-1)}) todavía no está cerrada: los Iniciales no se pueden comparar con sus Finales.`);
+  detectarAdvertenciasMediciones().filter(a=>a.tipo==='warning').forEach(a=>paraRevisar.push(a.texto));
+  detectarAdvertenciasPrecios().forEach(t=>paraRevisar.push(t));
+  const avisoRevisar = paraRevisar.length
+    ? `<div style="background:#FAEEDA;color:#633806;border-radius:8px;padding:10px 14px;margin-bottom:12px;font-size:12.5px;text-align:left;line-height:1.5"><strong><i class="ti ti-alert-triangle"></i> Antes de confirmar, revisá:</strong><br>${paraRevisar.map(t=>'• '+t).join('<br>')}</div>` : '';
   document.getElementById('modal').innerHTML = `
     <div class="modal-overlay">
       <div class="modal">
         <h2><i class="ti ti-lock"></i> Confirmar cierre</h2>
-        ${avisoEfectivo}
+        ${avisoEfectivo}${avisoRevisar}
         <p>Planilla <strong>${pStr(T.num)}</strong> · Turno <strong>${T.nombre}</strong> · ${T.fecha}<br><br>
         Total combustibles: <strong>$${totalCombustibles.toLocaleString('es-AR')}</strong><br>
         Efectivo esperado: <strong>$${efectivoEsperado.toLocaleString('es-AR')}</strong><br>
@@ -1845,55 +2781,97 @@ async function confirmarCierre(){
 }
 
 async function cerrarTurno(){
+  if(_cerrando) return;
+  const key = `T${T.num}`;
+  if(_estadoDe!==key){ toast('Volvé a abrir la planilla antes de cerrarla','error'); return; }
+  if(_cerradosAca[key] || turnosCerrados[key]){ document.getElementById('modal').innerHTML=''; toast('Esta planilla ya está cerrada','error'); return; }
   if(validarCierre().length){ toast('Faltan datos, revisá el turno','error'); document.getElementById('modal').innerHTML=''; return; }
-  const {porProducto, totalCombustibles, totalPagos, diferencia} = calcularTotales();
-  const cerrados = await fbLoad('turnosCerrados') || {};
-  if(cerrados[`T${T.num}`]){
-    // Otro usuario ya cerró este turno mientras esta pantalla estaba abierta: no pisar su cierre.
-    turnosCerrados = cerrados;
+  _cerrando = true;
+  try{
+    document.getElementById('modal').innerHTML = `<div class="modal-overlay"><div class="modal" style="max-width:340px"><p style="margin:0;font-size:14px;color:#374151"><i class="ti ti-refresh"></i> Guardando el cierre…<br><span style="font-size:12px;color:#6b7280">No cierres esta ventana.</span></p></div></div>`;
+    const Tn = T;
+    const {porProducto, porTanque, totalCombustibles, totalPagos, diferencia} = calcularTotales();
+    // Identifica ESTE cierre: si la respuesta se pierde y hay que reintentar, se reconoce como propio
+    const id = SESION + '-' + Tn.num;
+    const turno = {
+      planilla:Tn.num, fecha:Tn.fecha, fk:Tn.fk, turno:Tn.nombre, cerradoPor:currentUser.name, hora:ahoraAR().hhmm,
+      mediciones:copia(mediciones), precios:soloProductos(precios), pagos:copia(pagos), cuentaCorriente:copia(cuentaCorriente),
+      porProducto, porTanque, totalCombustibles, totalPagos, diferencia, kerosene:!!kerosenoActivo, idCierre:id
+    };
+    let previos = null, ajeno = null, r = null;
+    // Una planilla vieja pudo haber sido cerrada desde otra pantalla y estar ya en un archivo mensual
+    const actualNum = turnoActual().num;
+    let noSeSabe = null;
+    if(actualNum!=null && Tn.num < actualNum - TURNOS_SIEMPRE_EN_VIVO){
+      const ra = await buscarEnArchivo(key, Tn.fk);
+      if(ra.ok && ra.turno) ajeno = ra.turno;
+      else if(!ra.ok) noSeSabe = ra.error;
+    }
+    if(noSeSabe) r = {ok:false, error:noSeSabe};
+    for(let vuelta=0; vuelta<2 && !ajeno && !noSeSabe; vuelta++){
+      r = await fbActualizar('turnosCerrados', async (cerrados)=>{
+        cerrados = (cerrados && typeof cerrados==='object' && !Array.isArray(cerrados)) ? cerrados : {};
+        const ya = cerrados[key];
+        // Otra pantalla ya cerró este turno mientras esta estaba abierta: no se pisa su cierre.
+        if(ya && ya.idCierre!==id){ ajeno = ya; return fbCancelar({ajeno:true}); }
+        previos = {};
+        Object.keys(cerrados).forEach(k=>{ if(k!==key) previos[k]=cerrados[k]; });
+        const nuevo = Object.assign({}, previos, {[key]:turno});
+        // Si el documento quedaría demasiado cerca del tope de 1 MB, primero se archiva lo viejo
+        if(bytesUtf8(JSON.stringify(nuevo)) > TOPE_DURO) return fbCancelar({grande:true});
+        // Copia de seguridad del estado ANTERIOR, antes de escribir encima
+        if(!ya) await fbGuardar('turnosCerrados_respaldo', {turnos:previos, hecho:ahoraAR().fk+' '+ahoraAR().hhmm, antesDe:Tn.num});
+        return nuevo;
+      });
+      if(r.cancelado && r.grande && vuelta===0){ await archivarTurnosViejos({forzar:true}); continue; }
+      break;
+    }
+    if(ajeno){
+      await abrirPlanilla(Tn);
+      toast(`Este turno ya fue cerrado por ${ajeno.cerradoPor}. Se recargó la pantalla.`,'error');
+      return;
+    }
+    if(!r.ok){
+      // No se guardó: el borrador NO se toca, así no se pierde nada de lo cargado.
+      const motivo = r.grande ? 'el documento de turnos está lleno y no se pudo archivar lo viejo' : (r.error||'sin detalle');
+      document.getElementById('modal').innerHTML = `
+        <div class="modal-overlay"><div class="modal" style="max-width:520px">
+          <h2 style="color:#A32D2D"><i class="ti ti-alert-triangle"></i> El turno NO se pudo guardar</h2>
+          <div class="aviso-box aviso-error" style="margin-bottom:1rem">
+            <span>Todo lo que cargaste sigue a salvo (en el borrador y en esta computadora): no perdiste nada. Pero el cierre
+            <strong>no quedó informado</strong>. Probá de nuevo en un minuto; si vuelve a fallar, avisale a Franco
+            y cerralo en papel por ahora.</span>
+          </div>
+          <div style="font-size:12px;color:#6b7280;margin-bottom:1rem">Detalle técnico: ${esc(motivo)}</div>
+          <div style="display:flex;gap:8px;justify-content:flex-end">
+            <button class="btn" onclick="trasCierreFallido(${r.incierto?'true':'false'})">Cerrar</button>
+            <button class="btn btn-primary" onclick="cerrarTurno()">Reintentar</button>
+          </div>
+        </div></div>`;
+      return;
+    }
+    // ── El cierre está guardado y confirmado por la base ──
+    _cerradosAca[key] = true;       // desde acá no se sube ningún borrador más de esta planilla
+    delete _colaBorr[key];
+    borrarEspejo(key);
+    turnosCerrados = r.datos;
+    // El turno siguiente arranca con estos precios aunque nadie toque "Guardar precios".
+    // Solo si es la planilla vigente: cerrar una planilla vieja no cambia los precios de hoy.
+    if(esPlanillaVigente()) await fbGuardar('precios', soloProductos(precios));
+    // El borrador de este turno ya no sirve: el dato definitivo quedó en turnosCerrados
+    await fbActualizar('draftActual', (d)=>{
+      if(!d || typeof d!=='object' || d[key]===undefined) return fbCancelar({});
+      delete d[key]; return d;
+    });
+    _huellaBorr[key] = null;
     document.getElementById('modal').innerHTML='';
-    toast(`Este turno ya fue cerrado por ${cerrados[`T${T.num}`].cerradoPor}. Se recargó la pantalla.`,'error');
+    toast('✓ Turno '+pStr(Tn.num)+' cerrado','success');
     renderOperador();
-    return;
-  }
-  cerrados[`T${T.num}`] = {
-    planilla:T.num, fecha:T.fecha, fk:T.fk, turno:T.nombre, cerradoPor:currentUser.name, hora:ahoraAR().hhmm,
-    mediciones, precios: {...precios}, pagos: {...pagos}, cuentaCorriente: [...cuentaCorriente], porProducto, totalCombustibles, totalPagos, diferencia
-  };
-  // Copia de seguridad del estado ANTERIOR, antes de pisarlo. Si una escritura rompe el
-  // documento, acá queda cómo estaba hasta el cierre anterior.
-  const previos = {};
-  Object.keys(cerrados).forEach(k=>{ if(k!==`T${T.num}`) previos[k]=cerrados[k]; });
-  await fbSave('turnosCerrados_respaldo', {turnos:previos, hecho:ahoraAR().fk+' '+ahoraAR().hhmm, antesDe:T.num});
-
-  const guardado = await fbSave('turnosCerrados', cerrados);
-  if(!guardado.ok){
-    // No se guardó: el borrador NO se toca, así no se pierde nada de lo cargado.
-    document.getElementById('modal').innerHTML = `
-      <div class="modal-overlay"><div class="modal" style="max-width:520px">
-        <h2 style="color:#A32D2D"><i class="ti ti-alert-triangle"></i> El turno NO se pudo guardar</h2>
-        <div class="aviso-box aviso-error" style="margin-bottom:1rem">
-          <span>Todo lo que cargaste sigue guardado como borrador: no perdiste nada. Pero el cierre
-          <strong>no quedó informado</strong>. Probá de nuevo en un minuto; si vuelve a fallar, avisale a Franco
-          y cerralo en papel por ahora.</span>
-        </div>
-        <div style="font-size:12px;color:#6b7280;margin-bottom:1rem">Detalle técnico: ${esc(guardado.error||'sin detalle')}</div>
-        <div style="display:flex;gap:8px;justify-content:flex-end">
-          <button class="btn" onclick="document.getElementById('modal').innerHTML=''">Cerrar</button>
-          <button class="btn btn-primary" onclick="cerrarTurno()">Reintentar</button>
-        </div>
-      </div></div>`;
-    return;
-  }
-  await fbSave('precios', precios); // el turno siguiente arranca con estos precios aunque nadie toque "Guardar precios"
-  const draftLimpio = await fbLoad('draftActual') || {};
-  delete draftLimpio[`T${T.num}`]; // el borrador de este turno ya no sirve: el dato definitivo quedó en turnosCerrados
-  await fbSave('draftActual', draftLimpio);
-  turnosCerrados = cerrados;
-  document.getElementById('modal').innerHTML='';
-  toast('✓ Turno '+pStr(T.num)+' cerrado','success');
-  renderOperador();
-  archivarSiHaceFalta(cerrados); // sin await: el cierre ya terminó, esto va por detrás
+    pintarEstadoGuardado('nada');
+    // Lo que sigue va por detrás: no frena ni puede hacer fallar el cierre
+    const cerrados = r.datos, antes = previos;
+    _tareasFondo = (async()=>{ if(antes) await respaldoDiario(antes); await archivarSiHaceFalta(cerrados); })().catch(e=>console.warn('tareas de fondo:', e));
+  } finally { _cerrando = false; }
 }
 
 // ═══════════════════════════════════════════════════
@@ -1911,10 +2889,36 @@ function showAdm(sec, el){
   if(el) el.classList.add('active');
   renderAdmContent();
 }
+// Cada pestaña del panel lee lo que necesita. Si algo no se pudo leer, muestra el error con
+// un botón para reintentar: nunca números incompletos. Y si el usuario cambió de pestaña
+// mientras cargaba, el resultado viejo se descarta (no pisa lo que está mirando ahora).
+let _renderAdmN = 0;
+function tarjetaErrorAdm(e){
+  return `<div class="card" style="border:2px solid #A32D2D">
+    <div class="section-title" style="color:#A32D2D"><i class="ti ti-wifi-off"></i> No se pudieron cargar los datos</div>
+    <p style="font-size:13px;color:#6b7280;margin-bottom:1rem;line-height:1.6">${esc(msgError(e))}.<br>No se muestra nada para no mostrar números incompletos. Revisá la conexión y probá de nuevo.</p>
+    <button class="btn btn-primary" onclick="renderAdmContent()"><i class="ti ti-refresh"></i> Reintentar</button></div>`;
+}
+async function leerOError(doc, base){
+  const r = await fbLeer(doc, base);
+  if(!r.ok) throw ErrorDeLectura('no se pudo leer "'+doc+'": '+r.error);
+  return r.datos;
+}
 async function renderAdmContent(){
   const el=document.getElementById('adm-content');
+  const miVuelta = ++_renderAdmN;
+  const vigente = ()=> miVuelta===_renderAdmN;
+  try{
+    await _renderAdm(el, vigente);
+  }catch(e){
+    console.warn('renderAdmContent:', e);
+    if(vigente()) el.innerHTML = tarjetaErrorAdm(e);
+  }
+}
+async function _renderAdm(el, vigente){
   if(admSection==='resumen'){
     const cerrados = await cargarTurnosHistorico(admFk||T.fk, admFk||T.fk) || {};
+    if(!vigente()) return;
     turnosCerrados = cerrados;
     if(!admFk) admFk = T.fk;
     const fk = admFk;
@@ -1935,11 +2939,11 @@ async function renderAdmContent(){
       const cerrado = !!c;
       const esPasado = p.num < planillaActualReal;
       const esActual = p.num === planillaActualReal;
-      if(cerrado){ turnosCerradosDia++; totalVendidoDia+=c.totalCombustibles||0; litrosVendidosDia+=(c.porProducto||[]).reduce((s,x)=>s+(x.litros||0),0); }
+      if(cerrado){ turnosCerradosDia++; totalVendidoDia+=Number(c.totalCombustibles)||0; litrosVendidosDia+=(Array.isArray(c.porProducto)?c.porProducto:[]).reduce((s,x)=>s+((x&&x.litros)||0),0); }
       let estadoHtml, valorHtml;
       if(cerrado){
         estadoHtml = `<span class="badge badge-out" style="background:#f3f4f6;color:#6b7280"><i class="ti ti-lock" style="font-size:9px"></i> cerrado</span>`;
-        valorHtml = `<div style="font-size:17px;font-weight:700;margin:5px 0">$${c.totalCombustibles.toLocaleString('es-AR',{maximumFractionDigits:0})}</div>`;
+        valorHtml = `<div style="font-size:17px;font-weight:700;margin:5px 0">$${(Number(c.totalCombustibles)||0).toLocaleString('es-AR',{maximumFractionDigits:0})}</div>`;
       } else if(esPasado){
         estadoHtml = `<span class="badge badge-out"><i class="ti ti-alert-triangle" style="font-size:9px"></i> sin informar</span>`;
         valorHtml = `<div style="font-size:12px;color:#A32D2D;font-weight:500;margin:5px 0">falta cerrar este turno</div>`;
@@ -1957,7 +2961,7 @@ async function renderAdmContent(){
         </div>
         <div style="margin-top:4px">${estadoHtml}</div>
         ${valorHtml}
-        ${c?`<div style="font-size:11px;color:#6b7280">${c.cerradoPor} · ${c.hora}</div>`:''}
+        ${c?`<div style="font-size:11px;color:#6b7280">${esc(c.cerradoPor)} · ${esc(c.hora)}</div>`:''}
         ${cerrado?`<div style="margin-top:8px;display:flex;gap:4px;justify-content:center">
           <button class="btn btn-sm" style="font-size:11px;color:#185FA5;border-color:#185FA5" onclick="editarTurnoCerrado('${p.k}',${p.num})" title="Reabrir y editar"><i class="ti ti-pencil"></i> Editar</button>
           <button class="btn btn-sm" style="font-size:11px" onclick="reabrirTurno('${p.k}',${p.num})" title="Reabrir para que lo corrija el empleado"><i class="ti ti-lock-open"></i></button>
@@ -1983,14 +2987,21 @@ async function renderAdmContent(){
       <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:8px">${turnoCards}</div>`;
   } else if(admSection==='turnos'){
     const cerrados = await cargarTurnosHistorico() || {};
+    const papelera = await leerOError('papelera');
+    if(!vigente()) return;
     turnosCerrados = cerrados; // así el PDF encuentra también los turnos archivados
     const lista = turnosValidos(cerrados).sort((a,b)=>b.planilla-a.planilla);
+    const borrados = (papelera && Array.isArray(papelera.items)) ? papelera.items.filter(x=>x && x.turno && x.k) : [];
     el.innerHTML = renderReporteRango(cerrados) +
       `<div class="card"><div class="section-title" style="justify-content:space-between"><span><i class="ti ti-clock"></i> Turnos cerrados <span style="font-weight:400;color:#6b7280">— ${lista.length}</span></span><button class="btn btn-sm" onclick="descargarRespaldo()" title="Baja un archivo con todos los turnos, para guardarlo fuera de la plataforma"><i class="ti ti-download"></i> Descargar respaldo</button></div><div class="table-wrap"><table><thead><tr><th>Planilla</th><th>Fecha</th><th>Turno</th><th>Cerró</th><th>Hora</th><th>Combustibles</th><th>Pagos</th><th>Diferencia</th><th></th></tr></thead><tbody>
-      ${lista.map(c=>`<tr><td>${pStr(c.planilla)}</td><td>${c.fecha}</td><td><span class="badge badge-${c.turno}">${c.turno}</span></td><td>${c.cerradoPor}</td><td>${c.hora}</td><td>$${c.totalCombustibles.toLocaleString('es-AR',{maximumFractionDigits:0})}</td><td>$${c.totalPagos.toLocaleString('es-AR',{maximumFractionDigits:0})}</td><td class="${c.diferencia<0?'diff-bad':'diff-ok'}">${c.diferencia<0?'-':c.diferencia>0?'+':''}$${Math.abs(c.diferencia).toLocaleString('es-AR',{maximumFractionDigits:0})}</td><td style="white-space:nowrap"><button class="btn btn-sm" onclick="imprimirTurno(${c.planilla})" title="Exportar PDF"><i class="ti ti-file-download"></i> PDF</button> <button class="btn btn-sm" style="color:#185FA5;border-color:#185FA5" onclick="editarTurnoCerrado('T${c.planilla}',${c.planilla})" title="Reabrir y editar"><i class="ti ti-pencil"></i> Editar</button> <button class="btn btn-sm" style="color:#A32D2D;border-color:#A32D2D" onclick="borrarTurno('T${c.planilla}',${c.planilla})" title="Borrar turno"><i class="ti ti-trash"></i></button></td></tr>`).join('') || '<tr><td colspan="9" style="text-align:center;color:#9ca3af">Sin turnos cerrados todavía</td></tr>'}
-    </tbody></table></div></div>`;
+      ${lista.map(c=>`<tr><td>${pStr(c.planilla)}</td><td>${esc(c.fecha)}</td><td><span class="badge badge-${esc(c.turno)}">${esc(c.turno)}</span></td><td>${esc(c.cerradoPor)}</td><td>${esc(c.hora)}</td><td>$${c.totalCombustibles.toLocaleString('es-AR',{maximumFractionDigits:0})}</td><td>$${c.totalPagos.toLocaleString('es-AR',{maximumFractionDigits:0})}</td><td class="${c.diferencia<0?'diff-bad':'diff-ok'}">${c.diferencia<0?'-':c.diferencia>0?'+':''}$${Math.abs(c.diferencia).toLocaleString('es-AR',{maximumFractionDigits:0})}</td><td style="white-space:nowrap"><button class="btn btn-sm" onclick="imprimirTurno(${c.planilla})" title="Exportar PDF"><i class="ti ti-file-download"></i> PDF</button> <button class="btn btn-sm" style="color:#185FA5;border-color:#185FA5" onclick="editarTurnoCerrado('T${c.planilla}',${c.planilla})" title="Reabrir y editar"><i class="ti ti-pencil"></i> Editar</button> <button class="btn btn-sm" style="color:#A32D2D;border-color:#A32D2D" onclick="borrarTurno('T${c.planilla}',${c.planilla})" title="Borrar turno"><i class="ti ti-trash"></i></button></td></tr>`).join('') || '<tr><td colspan="9" style="text-align:center;color:#9ca3af">Sin turnos cerrados todavía</td></tr>'}
+    </tbody></table></div></div>` +
+      (borrados.length ? `<div class="card" style="margin-top:1rem"><div class="section-title"><i class="ti ti-trash"></i> Papelera <span style="font-weight:400;color:#6b7280">— últimos turnos borrados (se pueden recuperar)</span></div><div class="table-wrap"><table><thead><tr><th>Planilla</th><th>Fecha</th><th>Turno</th><th>Cerró</th><th>Combustibles</th><th>Borrado</th><th></th></tr></thead><tbody>
+      ${borrados.map((x,i)=>`<tr><td>${pStr(x.turno.planilla)}</td><td>${esc(x.turno.fecha||'—')}</td><td>${esc(x.turno.turno||'—')}</td><td>${esc(x.turno.cerradoPor||'—')}</td><td>$${(Number(x.turno.totalCombustibles)||0).toLocaleString('es-AR',{maximumFractionDigits:0})}</td><td style="font-size:12px;color:#6b7280">${esc(x.cuando||'')} · ${esc(x.por||'')}</td><td style="text-align:right"><button class="btn btn-sm" onclick="restaurarDePapelera('${esc(x.k)}','${esc(x.cuando||'')}')"><i class="ti ti-arrow-back-up"></i> Recuperar</button></td></tr>`).join('')}
+      </tbody></table></div></div>` : '');
   } else if(admSection==='cargar'){
     const cerrados = await cargarTurnosHistorico() || {};
+    if(!vigente()) return;
     turnosCerrados = cerrados;
     if(!window._cargarFk) window._cargarFk = T.fk;
     const fk = window._cargarFk;
@@ -2003,7 +3014,7 @@ async function renderAdmContent(){
       const esFuturo = p.num > numActual;
       let estado, accion;
       if(c){
-        estado = `<span class="badge badge-out" style="background:#f3f4f6;color:#6b7280"><i class="ti ti-lock" style="font-size:9px"></i> cerrada por ${c.cerradoPor}</span>`;
+        estado = `<span class="badge badge-out" style="background:#f3f4f6;color:#6b7280"><i class="ti ti-lock" style="font-size:9px"></i> cerrada por ${esc(c.cerradoPor)}</span>`;
         accion = `<button class="btn btn-sm" onclick="abrirPlanillaAdmin('${fk}',${p.ti})"><i class="ti ti-eye"></i> Abrir (ver / reabrir)</button>`;
       } else if(esFuturo){
         estado = `<span class="badge" style="color:#9ca3af;background:#f3f4f6">○ no iniciada</span>`;
@@ -2036,9 +3047,12 @@ async function renderAdmContent(){
       <div class="table-wrap"><table><thead><tr><th>Planilla</th><th>Turno</th><th>Estado</th><th></th></tr></thead><tbody>${filas}</tbody></table></div>
     </div>`;
   } else if(admSection==='ctacte'){
-    const cerrados = await cargarTurnosHistorico(ccDesde, ccHasta) || {};
+    // El saldo de cada cliente es histórico: hace falta TODO, no solo el rango que se mira
+    const cerrados = await cargarTurnosHistorico() || {};
+    const cobr = await leerOError('cobranzas');
+    if(!vigente()) return;
     turnosCerrados = cerrados;
-    const cobranzas = await fbLoad('cobranzas') || [];
+    const cobranzas = Array.isArray(cobr) ? cobr.filter(p=>p && typeof p==='object') : [];
     const MIN='2026-07-10';
     if(!ccDesde) ccDesde=MIN;
     if(!ccHasta) ccHasta=T.fk;
@@ -2110,23 +3124,26 @@ async function renderAdmContent(){
     </div>`;
   } else if(admSection==='litros'){
     const cerrados = await cargarTurnosHistorico(ltDesde, ltHasta) || {};
+    if(!vigente()) return;
     turnosCerrados = cerrados;
     const MIN='2026-07-10';
     if(!ltDesde) ltDesde=MIN;
     if(!ltHasta) ltHasta=T.fk;
-    const porDia={}, porProd={};
+    const porDia={}, porTan={};
     turnosValidos(cerrados).forEach(c=>{
       const fk=c.fk||fechaAFk(c.fecha);
       if(!fk || diffDiasFk(ltDesde,fk)<0 || diffDiasFk(fk,ltHasta)<0) return;
-      (c.porProducto||[]).forEach(p=>{
-        if(ltProductoF!=='Todos' && p.producto!==ltProductoF) return;
+      ventasPorTanque(c).forEach(p=>{
+        if(ltProductoF!=='Todos' && p.tanque!==ltProductoF) return;
         if(!(p.litros>0)) return;
         if(!porDia[fk]) porDia[fk]={litros:0,importe:0};
         porDia[fk].litros+=p.litros; porDia[fk].importe+=p.importe;
-        if(!porProd[p.producto]) porProd[p.producto]={litros:0,importe:0};
-        porProd[p.producto].litros+=p.litros; porProd[p.producto].importe+=p.importe;
+        if(!porTan[p.tanque]) porTan[p.tanque]={tanque:p.tanque, etiqueta:p.etiqueta, producto:p.producto, litros:0, importe:0};
+        porTan[p.tanque].litros+=p.litros; porTan[p.tanque].importe+=p.importe;
       });
     });
+    // en orden de tanque (los dos Super juntos); lo que no tenga tanque conocido va al final
+    const filasTan = ORDEN_TANQUES.filter(t=>porTan[t]).map(t=>porTan[t]).concat(Object.keys(porTan).filter(t=>ORDEN_TANQUES.indexOf(t)<0).map(t=>porTan[t]));
     const dias = Object.keys(porDia).sort().reverse();
     const totL = dias.reduce((s,d)=>s+porDia[d].litros,0), totI = dias.reduce((s,d)=>s+porDia[d].importe,0);
     el.innerHTML = `<div class="card" style="margin-bottom:1rem">
@@ -2134,13 +3151,13 @@ async function renderAdmContent(){
       <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:flex-end">
         <div><label style="font-size:11px;color:#6b7280;display:block">Desde</label><input type="date" value="${ltDesde}" min="${MIN}" max="${T.fk}" onchange="ltDesde=this.value;renderAdmContent()" style="width:auto;margin:0;padding:6px 8px;font-size:13px"></div>
         <div><label style="font-size:11px;color:#6b7280;display:block">Hasta</label><input type="date" value="${ltHasta}" min="${MIN}" max="${T.fk}" onchange="ltHasta=this.value;renderAdmContent()" style="width:auto;margin:0;padding:6px 8px;font-size:13px"></div>
-        <div><label style="font-size:11px;color:#6b7280;display:block">Combustible</label><select onchange="ltProductoF=this.value;renderAdmContent()" style="width:auto;margin:0;padding:6px 8px;font-size:13px"><option value="Todos">Todos</option>${PRODUCTOS.map(p=>`<option value="${p}" ${ltProductoF===p?'selected':''}>${nombreProducto(p)}</option>`).join('')}</select></div>
+        <div><label style="font-size:11px;color:#6b7280;display:block">Tanque</label><select onchange="ltProductoF=this.value;renderAdmContent()" style="width:auto;margin:0;padding:6px 8px;font-size:13px">${opcionesTanque(ltProductoF)}</select></div>
       </div>
     </div>
     <div class="card" style="margin-bottom:1rem;border:2px solid #185FA5">
       <div class="section-title" style="display:flex;justify-content:space-between;flex-wrap:wrap;gap:6px"><span><i class="ti ti-sum"></i> Total del rango</span><span style="font-size:14px"><strong>${totL.toLocaleString('es-AR',{maximumFractionDigits:1})} L</strong> · <strong>$${totI.toLocaleString('es-AR',{maximumFractionDigits:0})}</strong></span></div>
-      <div class="table-wrap"><table><thead><tr><th>Combustible</th><th style="text-align:right">Litros</th><th style="text-align:right">Importe</th></tr></thead><tbody>
-      ${Object.entries(porProd).sort((a,b)=>b[1].litros-a[1].litros).map(([pr,v])=>`<tr><td><span class="producto-dot" style="background:${PRODUCT_COLORS[pr]||'#6b7280'}"></span><span style="font-weight:700;color:${PRODUCT_COLORS[pr]||'#374151'}">${nombreProducto(pr)}</span></td><td style="text-align:right">${v.litros.toLocaleString('es-AR',{maximumFractionDigits:1})}</td><td style="text-align:right;font-weight:600">$${v.importe.toLocaleString('es-AR',{maximumFractionDigits:0})}</td></tr>`).join('') || '<tr><td colspan="3" style="text-align:center;color:#9ca3af">Sin ventas en el rango</td></tr>'}
+      <div class="table-wrap"><table><thead><tr><th>Tanque</th><th style="text-align:right">Litros</th><th style="text-align:right">Importe</th></tr></thead><tbody>
+      ${filasTan.map(v=>`<tr><td>${celdaTanque(v)}</td><td style="text-align:right">${v.litros.toLocaleString('es-AR',{maximumFractionDigits:1})}</td><td style="text-align:right;font-weight:600">$${v.importe.toLocaleString('es-AR',{maximumFractionDigits:0})}</td></tr>`).join('') || '<tr><td colspan="3" style="text-align:center;color:#9ca3af">Sin ventas en el rango</td></tr>'}
       </tbody></table></div>
     </div>
     <div class="card">
@@ -2151,9 +3168,10 @@ async function renderAdmContent(){
       <p style="font-size:12px;color:#9ca3af;margin-top:8px">Solo se computan turnos cerrados. Los días sin ningún cierre no aparecen.</p>
     </div>`;
   } else if(admSection==='usuarios'){
-    const [b, passesData] = await Promise.all([ fbLoad('bloqueados'), fbLoad('passes', FB_BASE_NOCHERO) ]);
-    bloqueados = b || bloqueados;
-    const passesActuales = passesData || {};
+    const [b, passesData] = await Promise.all([ leerOError('bloqueados'), leerOError('passes', FB_BASE_NOCHERO) ]);
+    if(!vigente()) return;
+    bloqueados = (b && typeof b==='object') ? b : {};
+    const passesActuales = (passesData && typeof passesData==='object') ? passesData : {};
     el.innerHTML = `<div class="card">
       <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:1rem">
         <p style="font-size:13px;color:#6b7280;margin:0;flex:1;min-width:240px"><i class="ti ti-info-circle"></i> El bloqueo es propio de esta app (no afecta Stock Nochero). La contraseña y los usuarios agregados sí son compartidos con Stock Nochero. Clic en 🔑 para cambiar la contraseña.</p>
@@ -2164,14 +3182,14 @@ async function renderAdmContent(){
         const pass = passesActuales[u.id] || u.pass;
         const bloq = !!bloqueados[u.id];
         return `<tr>
-          <td><strong>${u.name}</strong>${bloq?' <span class="badge badge-out" style="margin-left:4px">bloqueado</span>':''}${usuariosExtra.some(x=>x.id===u.id)?' <span class="badge" style="margin-left:4px;background:#E6F1FB;color:#0C447C">agregado</span>':''}</td>
-          <td><span class="badge badge-${u.role==='admin'?'admin':'operador'}">${u.cargo}</span></td>
-          <td><code style="font-size:12px;background:#f3f4f6;padding:2px 6px;border-radius:4px">${u.id}</code></td>
-          <td><code style="font-size:12px;background:#f3f4f6;padding:2px 6px;border-radius:4px">${pass}</code></td>
+          <td><strong>${esc(u.name)}</strong>${bloq?' <span class="badge badge-out" style="margin-left:4px">bloqueado</span>':''}${usuariosExtra.some(x=>x.id===u.id)?' <span class="badge" style="margin-left:4px;background:#E6F1FB;color:#0C447C">agregado</span>':''}</td>
+          <td><span class="badge badge-${u.role==='admin'?'admin':'operador'}">${esc(u.cargo)}</span></td>
+          <td><code style="font-size:12px;background:#f3f4f6;padding:2px 6px;border-radius:4px">${esc(u.id)}</code></td>
+          <td><code style="font-size:12px;background:#f3f4f6;padding:2px 6px;border-radius:4px">${esc(pass)}</code></td>
           <td style="white-space:nowrap">
-            <button class="btn btn-sm" onclick="editarPass('${u.id}','${u.name}')" title="Cambiar contraseña"><i class="ti ti-key"></i></button>
-            ${u.id!=='franco' ? `<button class="btn btn-sm" style="${bloq?'color:#A32D2D;border-color:#A32D2D':''}" onclick="toggleBloqueo('${u.id}')" title="${bloq?'Desbloquear':'Bloquear'}"><i class="ti ti-${bloq?'lock-open':'ban'}"></i></button>` : ''}
-            ${usuariosExtra.some(x=>x.id===u.id) ? `<button class="btn btn-sm" style="color:#A32D2D;border-color:#A32D2D" onclick="eliminarUsuarioExtra('${u.id}','${u.name}')" title="Eliminar usuario"><i class="ti ti-trash"></i></button>` : ''}
+            <button class="btn btn-sm" onclick="editarPass('${esc(u.id)}')" title="Cambiar contraseña"><i class="ti ti-key"></i></button>
+            ${u.id!=='franco' ? `<button class="btn btn-sm" style="${bloq?'color:#A32D2D;border-color:#A32D2D':''}" onclick="toggleBloqueo('${esc(u.id)}')" title="${bloq?'Desbloquear':'Bloquear'}"><i class="ti ti-${bloq?'lock-open':'ban'}"></i></button>` : ''}
+            ${usuariosExtra.some(x=>x.id===u.id) ? `<button class="btn btn-sm" style="color:#A32D2D;border-color:#A32D2D" onclick="eliminarUsuarioExtra('${esc(u.id)}')" title="Eliminar usuario"><i class="ti ti-trash"></i></button>` : ''}
           </td>
         </tr>`;
       }).join('')}
@@ -2214,8 +3232,8 @@ function sugerirIdUsuario(){
 }
 async function guardarUsuarioNuevo(){
   const msg = document.getElementById('nu-msg');
-  const nombre = (document.getElementById('nu-nombre')?.value||'').trim();
-  const id = (document.getElementById('nu-id')?.value||'').trim().toLowerCase();
+  const nombre = (document.getElementById('nu-nombre')?.value||'').trim().replace(/[<>"'&]/g,'');
+  const id = (document.getElementById('nu-id')?.value||'').trim().toLowerCase().replace(/[^a-z0-9]/g,'');
   const cargo = document.getElementById('nu-cargo')?.value||'Refuerzo';
   const pass = (document.getElementById('nu-pass')?.value||'').trim();
   if(!nombre){ msg.textContent='Escribí el nombre'; return; }
@@ -2224,48 +3242,59 @@ async function guardarUsuarioNuevo(){
   if(USERS.some(u=>u.id===id)){ msg.textContent=`Ya existe un usuario "${id}"`; return; }
   const nuevo = {id, name:nombre, role: cargo==='Administrador'?'admin':'operador', cargo,
                  pass, refuerzo: cargo==='Refuerzo'};
-  const extra = await fbLoad('usuariosExtra', FB_BASE_NOCHERO) || [];
-  if(extra.some(u=>u.id===id)){ msg.textContent=`Ya existe un usuario "${id}"`; return; }
-  extra.push(nuevo);
-  await fbSave('usuariosExtra', extra, FB_BASE_NOCHERO);
-  aplicarUsuarios(extra);
+  const r = await fbActualizar('usuariosExtra', (extra)=>{
+    extra = Array.isArray(extra) ? extra : [];
+    if(extra.some(u=>u && u.id===id)) return fbCancelar({repetido:true});
+    return extra.concat([nuevo]);
+  }, FB_BASE_NOCHERO);
+  if(r.cancelado){ msg.textContent=`Ya existe un usuario "${id}"`; return; }
+  if(!r.ok){ msg.textContent='No se pudo guardar: '+r.error; return; }
+  aplicarUsuarios(r.datos);
   document.getElementById('modal').innerHTML='';
   toast(`✓ ${nombre} agregado — ya puede entrar en ambas plataformas`,'success');
   renderAdmContent();
 }
-function eliminarUsuarioExtra(uid, nombre){
+function eliminarUsuarioExtra(uid){
+  const u = USERS.find(x=>x.id===uid);
+  if(!u) return;
   document.getElementById('modal').innerHTML = `
     <div class="modal-overlay"><div class="modal">
-      <h2 style="color:#A32D2D"><i class="ti ti-trash"></i> ¿Eliminar a ${nombre}?</h2>
+      <h2 style="color:#A32D2D"><i class="ti ti-trash"></i> ¿Eliminar a ${esc(u.name)}?</h2>
       <p>No va a poder iniciar sesión en ninguna de las dos plataformas. Los turnos que ya cargó se conservan.</p>
       <div class="modal-btns">
         <button class="btn" onclick="document.getElementById('modal').innerHTML=''">Cancelar</button>
-        <button class="btn btn-danger" onclick="confirmarEliminarUsuario('${uid}','${nombre}')">Eliminar</button>
+        <button class="btn btn-danger" onclick="confirmarEliminarUsuario('${esc(uid)}')">Eliminar</button>
       </div>
     </div></div>`;
 }
-async function confirmarEliminarUsuario(uid, nombre){
-  let extra = await fbLoad('usuariosExtra', FB_BASE_NOCHERO) || [];
-  extra = extra.filter(u=>u.id!==uid);
-  await fbSave('usuariosExtra', extra, FB_BASE_NOCHERO);
-  aplicarUsuarios(extra);
+async function confirmarEliminarUsuario(uid){
+  const nombre = (USERS.find(x=>x.id===uid)||{}).name || uid;
+  const r = await fbActualizar('usuariosExtra', (extra)=>{
+    extra = Array.isArray(extra) ? extra : [];
+    return extra.filter(u=>u && u.id!==uid);
+  }, FB_BASE_NOCHERO);
   document.getElementById('modal').innerHTML='';
+  if(!r.ok){ toast('No se pudo eliminar: '+r.error,'error'); return; }
+  aplicarUsuarios(r.datos);
   toast(`${nombre} eliminado`,'error');
   renderAdmContent();
 }
 
-async function editarPass(uid, nombre){
-  const passesActuales = await fbLoad('passes', FB_BASE_NOCHERO) || {};
-  const actual = passesActuales[uid] || USERS.find(u=>u.id===uid)?.pass || '';
+async function editarPass(uid){
+  const u = USERS.find(x=>x.id===uid);
+  if(!u) return;
+  const rp = await fbLeer('passes', FB_BASE_NOCHERO);
+  if(!rp.ok){ toast('No hay conexión: no se puede cambiar la contraseña ahora','error'); return; }
+  const actual = ((rp.datos||{})[uid]) || u.pass || '';
   document.getElementById('modal').innerHTML = `
     <div class="modal-overlay">
       <div class="modal">
         <h2><i class="ti ti-key"></i> Cambiar contraseña</h2>
-        <p>Usuario: <strong>${nombre}</strong> · se actualiza también en Stock Nochero</p>
-        <input type="text" autocomplete="off" id="inp-new-pass" value="${actual}" style="margin-bottom:1rem" onkeydown="if(event.key==='Enter')guardarPass('${uid}')">
+        <p>Usuario: <strong>${esc(u.name)}</strong> · se actualiza también en Stock Nochero</p>
+        <input type="text" autocomplete="off" id="inp-new-pass" value="${esc(actual)}" style="margin-bottom:1rem" onkeydown="if(event.key==='Enter')guardarPass('${esc(uid)}')">
         <div class="modal-btns">
           <button class="btn" onclick="document.getElementById('modal').innerHTML=''">Cancelar</button>
-          <button class="btn btn-primary" onclick="guardarPass('${uid}')">Guardar</button>
+          <button class="btn btn-primary" onclick="guardarPass('${esc(uid)}')">Guardar</button>
         </div>
       </div>
     </div>`;
@@ -2274,9 +3303,12 @@ async function editarPass(uid, nombre){
 async function guardarPass(uid){
   const v = (document.getElementById('inp-new-pass')?.value||'').trim();
   if(v.length<3){ toast('Mínimo 3 caracteres','error'); return; }
-  const passesActuales = await fbLoad('passes', FB_BASE_NOCHERO) || {};
-  passesActuales[uid] = v;
-  await fbSave('passes', passesActuales, FB_BASE_NOCHERO);
+  // Se cambia SOLO la de este usuario, sobre lo que hay guardado en este momento
+  const r = await fbActualizar('passes', (p)=>{
+    p = (p && typeof p==='object' && !Array.isArray(p)) ? p : {};
+    p[uid] = v; return p;
+  }, FB_BASE_NOCHERO);
+  if(!r.ok){ toast('No se pudo guardar la contraseña: '+r.error,'error'); return; }
   document.getElementById('modal').innerHTML='';
   toast(`✓ Contraseña de ${USERS.find(u=>u.id===uid)?.name} actualizada en ambas plataformas`,'success');
   renderAdmContent();
@@ -2291,19 +3323,21 @@ function imprimirTurno(numPlanilla){
   c = {...c, pagos:(c.pagos&&typeof c.pagos==='object')?c.pagos:{}, cuentaCorriente:Array.isArray(c.cuentaCorriente)?c.cuentaCorriente:[], porProducto:Array.isArray(c.porProducto)?c.porProducto:[], mediciones:Array.isArray(c.mediciones)?c.mediciones:[], totalCombustibles:Number(c.totalCombustibles)||0, diferencia:Number(c.diferencia)||0};
   const filasMediciones = picosEnOrdenPlanilla().map(p=>{
     const m = c.mediciones.find(x=>x && x.pico===p.pico) || {inicial:null, final:null};
-    const litros = (m.final!=null && m.inicial!=null) ? Math.max(0,(m.final-m.inicial)) : 0;
+    const litros = litrosDePico(m) || 0;
     return `<tr><td>${p.surtidor}</td><td>${p.cara}</td><td>Pico ${p.pico}</td><td>${etiquetaPico(p.pico)}</td><td style="text-align:right">${m.inicial!=null?String(m.inicial).padStart(6,'0'):'—'}</td><td style="text-align:right">${m.final!=null?String(m.final).padStart(6,'0'):'—'}</td><td style="text-align:right">${litros.toLocaleString('es-AR',{maximumFractionDigits:1})}</td></tr>`;
   }).join('');
   const preciosPdf = (c.precios && typeof c.precios==='object') ? c.precios : {};
-  const filasProductos = c.porProducto.map(p=>`<tr><td>${nombreProducto(p.producto)}</td><td style="text-align:right">$${(preciosPdf[p.producto]||0).toLocaleString('es-AR')}</td><td style="text-align:right">${(p.litros||0).toLocaleString('es-AR',{maximumFractionDigits:1})}</td><td style="text-align:right">$${(p.importe||0).toLocaleString('es-AR',{maximumFractionDigits:0})}</td></tr>`).join('');
+  const filasProductos = ventasPorTanque(c).map(p=>`<tr><td>${esc(p.tanque)}</td><td>${esc(p.etiqueta)}</td><td style="text-align:right">$${(Number(preciosPdf[p.producto])||0).toLocaleString('es-AR')}</td><td style="text-align:right">${(p.litros||0).toLocaleString('es-AR',{maximumFractionDigits:1})}</td><td style="text-align:right">$${(p.importe||0).toLocaleString('es-AR',{maximumFractionDigits:0})}</td></tr>`).join('');
   const noEfectivoPdf = MEDIOS_PAGO.filter(m=>m.id!=='efectivo');
   const filasResta = noEfectivoPdf.map(m=>`<tr><td>− ${m.label}</td><td style="text-align:right">$${(c.pagos[m.id]||0).toLocaleString('es-AR')}</td></tr>`).join('');
   const totalNoEfectivoPdf = noEfectivoPdf.reduce((s,m)=>s+(c.pagos[m.id]||0),0);
   const efectivoEsperadoPdf = c.totalCombustibles - totalNoEfectivoPdf;
   const cc = c.cuentaCorriente || [];
-  const filasCC = cc.map(r=>`<tr><td>${r.fecha}</td><td style="text-align:right">${r.litros.toLocaleString('es-AR',{maximumFractionDigits:2})}</td><td>${esc(r.cliente)}</td><td>${esc(nombreProducto(r.producto))}</td><td style="text-align:right">$${r.importe.toLocaleString('es-AR')}</td></tr>`).join('');
+  const filasCC = cc.filter(r=>r).map(r=>`<tr><td>${esc(r.fecha)}</td><td style="text-align:right">${(Number(r.litros)||0).toLocaleString('es-AR',{maximumFractionDigits:2})}</td><td>${esc(r.cliente)}</td><td>${esc(nombreProducto(r.producto))}</td><td style="text-align:right">$${(Number(r.importe)||0).toLocaleString('es-AR')}</td></tr>`).join('');
   const totalCC = cc.reduce((s,r)=>s+(r.importe||0),0);
-  const win = window.open('','_blank');
+  let win = null;
+  try{ win = window.open('','_blank'); }catch(e){ win = null; }
+  if(!win || !win.document){ toast('El navegador bloqueó la ventana del PDF: permití las ventanas emergentes para esta página y probá de nuevo','error'); return; }
   win.document.write(`
     <html><head><title>Combustibles Cierre — Planilla ${pStr(numPlanilla)}</title>
     <style>
@@ -2317,12 +3351,12 @@ function imprimirTurno(numPlanilla){
       @media print{.no-print{display:none}}
     </style></head><body>
     <h1>⛽ Combustibles Cierre — Planilla ${pStr(numPlanilla)}</h1>
-    <div class="meta">Turno <strong>${c.turno}</strong> · ${c.fecha} · Cerró: <strong>${c.cerradoPor}</strong> a las ${c.hora}</div>
+    <div class="meta">Turno <strong>${esc(c.turno)}</strong> · ${esc(c.fecha)} · Cerró: <strong>${esc(c.cerradoPor)}</strong> a las ${esc(c.hora)}</div>
     <h2>Lectura de surtidores — Aforadores mecánicos</h2>
     <table><thead><tr><th>Surtidor</th><th>Cara</th><th>Pico</th><th>Producto</th><th>Inicial</th><th>Final</th><th>Litros</th></tr></thead><tbody>${filasMediciones}</tbody></table>
-    <h2>Totales por producto</h2>
-    <table><thead><tr><th>Producto</th><th>Precio/L</th><th>Litros</th><th>Importe</th></tr></thead><tbody>${filasProductos}
-    <tr class="tot"><td colspan="3">TOTAL COMBUSTIBLES</td><td style="text-align:right">$${c.totalCombustibles.toLocaleString('es-AR',{maximumFractionDigits:0})}</td></tr></tbody></table>
+    <h2>Totales por tanque</h2>
+    <table><thead><tr><th>Tanque</th><th>Combustible</th><th>Precio/L</th><th>Litros</th><th>Importe</th></tr></thead><tbody>${filasProductos}
+    <tr class="tot"><td colspan="4">TOTAL COMBUSTIBLES</td><td style="text-align:right">$${c.totalCombustibles.toLocaleString('es-AR',{maximumFractionDigits:0})}</td></tr></tbody></table>
     <h2>Cierre de caja</h2>
     <table><thead><tr><th>Concepto</th><th>Importe</th></tr></thead><tbody>
     <tr class="tot"><td>Total Combustibles (Ventas)</td><td style="text-align:right">$${c.totalCombustibles.toLocaleString('es-AR',{maximumFractionDigits:0})}</td></tr>
@@ -2338,7 +3372,7 @@ function imprimirTurno(numPlanilla){
     <button class="no-print" onclick="window.print()" style="padding:8px 16px;margin-top:10px">Imprimir / Guardar PDF</button>
     </body></html>`);
   win.document.close();
-  setTimeout(()=>win.print(), 400);
+  setTimeout(()=>{ try{ win.print(); }catch(e){} }, 400);
 }
 
 function generarReporte(){
@@ -2360,8 +3394,8 @@ function buildGraficoSemanal(turnosRango){
     if(!fk) continue;
     const ws = weekStartFk(fk);
     if(!(ws in semanas)) semanas[ws] = 0;
-    (c.porProducto||[]).forEach(p=>{
-      if(rptProducto!=='Todos' && p.producto!==rptProducto) return;
+    ventasPorTanque(c).forEach(p=>{
+      if(rptProducto!=='Todos' && p.tanque!==rptProducto) return;
       semanas[ws] += rptMetrica==='litros' ? p.litros : p.importe;
     });
   }
@@ -2374,7 +3408,7 @@ function buildGraficoSemanal(turnosRango){
     return '$'+Math.round(val);
   };
   const btnMetrica = (val,txt)=>`<button class="btn btn-sm ${rptMetrica===val?'btn-primary':''}" onclick="setRptMetrica('${val}')">${txt}</button>`;
-  const optProd = ['Todos',...PRODUCTOS].map(pr=>`<option value="${pr}" ${rptProducto===pr?'selected':''}>${pr==='Todos'?pr:nombreProducto(pr)}</option>`).join('');
+  const optProd = opcionesTanque(rptProducto);
   const controles = `<div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">
       ${btnMetrica('pesos','$ Pesos')}
       ${btnMetrica('litros','Litros')}
@@ -2459,14 +3493,14 @@ function renderReporteRango(cerrados){
     if(turnosRango.length===0){
       resultHtml = `<div class="alert alert-info" style="margin-bottom:1rem"><i class="ti ti-info-circle"></i> No hay turnos cerrados en ese rango.</div>`;
     } else {
-      const resumen = {};
-      PRODUCTOS.forEach(p=>resumen[p]={litros:0,importe:0});
+      const resumen = {};   // por tanque
       let totalCombustibles=0;
       turnosRango.forEach(c=>{
         totalCombustibles += c.totalCombustibles||0;
-        (c.porProducto||[]).forEach(p=>{ if(!resumen[p.producto]) resumen[p.producto]={litros:0,importe:0}; resumen[p.producto].litros+=p.litros; resumen[p.producto].importe+=p.importe; });
+        ventasPorTanque(c).forEach(p=>{ if(!resumen[p.tanque]) resumen[p.tanque]={tanque:p.tanque, etiqueta:p.etiqueta, producto:p.producto, litros:0, importe:0}; resumen[p.tanque].litros+=p.litros; resumen[p.tanque].importe+=p.importe; });
       });
       const totalLitros = Object.values(resumen).reduce((s,p)=>s+p.litros,0);
+      const filasResumen = ORDEN_TANQUES.filter(t=>resumen[t]).map(t=>resumen[t]).concat(Object.keys(resumen).filter(t=>ORDEN_TANQUES.indexOf(t)<0).map(t=>resumen[t])).filter(v=>v.litros>0);
       resultHtml = `<div class="card" style="border:2px solid #185FA5">
         <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:1rem;flex-wrap:wrap;gap:8px">
           <div class="section-title" style="margin:0"><i class="ti ti-chart-bar"></i> Reporte: ${fkDisplay(rptDesde)} → ${fkDisplay(rptHasta)}</div>
@@ -2475,12 +3509,12 @@ function renderReporteRango(cerrados){
         ${buildGraficoSemanal(turnosRango)}
         <table style="width:100%;font-size:13px;border-collapse:collapse">
           <thead><tr>
-            <th style="text-align:left;padding:5px 8px;color:#6b7280;font-weight:500;border-bottom:1px solid #e5e7eb;background:#f9fafb">Producto</th>
+            <th style="text-align:left;padding:5px 8px;color:#6b7280;font-weight:500;border-bottom:1px solid #e5e7eb;background:#f9fafb">Tanque</th>
             <th style="text-align:right;padding:5px 8px;color:#6b7280;font-weight:500;border-bottom:1px solid #e5e7eb;background:#f9fafb">Litros</th>
             <th style="text-align:right;padding:5px 8px;color:#6b7280;font-weight:500;border-bottom:1px solid #e5e7eb;background:#f9fafb">Total</th>
           </tr></thead><tbody>
-          ${Object.entries(resumen).filter(([,v])=>v.litros>0).sort((a,b)=>b[1].importe-a[1].importe).map(([prod,v])=>`<tr>
-            <td style="padding:5px 8px;border-bottom:1px solid #f3f4f6"><span class="producto-dot" style="background:${PRODUCT_COLORS[prod]||'#6b7280'}"></span>${nombreProducto(prod)}</td>
+          ${filasResumen.map(v=>`<tr>
+            <td style="padding:5px 8px;border-bottom:1px solid #f3f4f6">${celdaTanque(v)}</td>
             <td style="padding:5px 8px;text-align:right;border-bottom:1px solid #f3f4f6">${v.litros.toLocaleString('es-AR',{maximumFractionDigits:1})}</td>
             <td style="padding:5px 8px;text-align:right;border-bottom:1px solid #f3f4f6;font-weight:600">$${v.importe.toLocaleString('es-AR',{maximumFractionDigits:0})}</td>
           </tr>`).join('') || '<tr><td colspan="3" style="text-align:center;color:#9ca3af;padding:1rem">Sin ventas</td></tr>'}
@@ -2521,9 +3555,14 @@ async function registrarCobranza(){
   const nota = (document.getElementById('cb-nota')?.value||'').trim();
   if(!fk || !cliente){ toast('Elegí fecha y cliente','error'); return; }
   if(importe<=0){ toast('Cargá el importe del pago','error'); return; }
-  const cobranzas = await fbLoad('cobranzas') || [];
-  cobranzas.push({id:'p'+Date.now(), fk, cliente, importe, nota, por: currentUser?.name||''});
-  await fbSave('cobranzas', cobranzas);
+  const pago = {id:'p'+ahoraReal()+Math.random().toString(36).slice(2,6), fk, cliente, importe, nota, por: currentUser?.name||''};
+  // Se agrega SOBRE lo que hay guardado en este momento (si no se pudo leer, no se escribe)
+  const r = await fbActualizar('cobranzas', (cob)=>{
+    cob = Array.isArray(cob) ? cob : [];
+    if(cob.some(p=>p && p.id===pago.id)) return fbCancelar({yaEsta:true});   // reintento de un guardado que sí había entrado
+    return cob.concat([pago]);
+  });
+  if(!r.ok && !r.yaEsta){ toast('El pago NO se registró: '+r.error,'error'); return; }
   toast(`✓ Pago de ${cliente} por $${importe.toLocaleString('es-AR')} registrado`,'success');
   renderAdmContent();
 }
@@ -2534,15 +3573,18 @@ function borrarCobranza(id){
       <p>El pago se elimina y la deuda del cliente vuelve a subir por ese monto.</p>
       <div class="modal-btns">
         <button class="btn" onclick="document.getElementById('modal').innerHTML=''">Cancelar</button>
-        <button class="btn btn-danger" onclick="confirmarBorrarCobranza('${id}')">Borrar</button>
+        <button class="btn btn-danger" onclick="confirmarBorrarCobranza('${esc(id)}')">Borrar</button>
       </div>
     </div></div>`;
 }
 async function confirmarBorrarCobranza(id){
-  let cobranzas = await fbLoad('cobranzas') || [];
-  cobranzas = cobranzas.filter(p=>p.id!==id);
-  await fbSave('cobranzas', cobranzas);
+  const r = await fbActualizar('cobranzas', (cob)=>{
+    cob = Array.isArray(cob) ? cob : [];
+    if(!cob.some(p=>p && p.id===id)) return fbCancelar({noEsta:true});
+    return cob.filter(p=>p && p.id!==id);
+  });
   document.getElementById('modal').innerHTML='';
+  if(!r.ok && !r.noEsta){ toast('El pago NO se borró: '+r.error,'error'); return; }
   toast('Pago eliminado','error');
   renderAdmContent();
 }
@@ -2560,25 +3602,46 @@ function reabrirTurno(k, num){
       </div>
     </div>`;
 }
-async function confirmarReabrir(k){
-  // El turno puede estar en el documento del mes o en un archivo mensual
-  const datos = await buscarTurnoCerrado(k);
-  if(datos){
-    // Restaurar los datos del turno al borrador ANTES de sacarlo de cerrados,
-    // para que al reabrirlo aparezca todo cargado y editable (no vacío).
-    const draft = await fbLoad('draftActual') || {};
-    draft[k] = {mediciones:datos.mediciones||[], pagos:datos.pagos||{}, precios:datos.precios||{}, cuentaCorriente:datos.cuentaCorriente||[], user:datos.cerradoPor, fecha:datos.fecha, turno:datos.turno};
-    await fbSave('draftActual', draft);
+// Reabre un turno cerrado. Orden a prueba de cortes: PRIMERO sus datos quedan confirmados en
+// el borrador, y recién después sale de los cerrados. Si se corta en el medio, el turno
+// sigue cerrado y completo. Devuelve true si se reabrió.
+async function confirmarReabrir(k, sinRepintar){
+  const fallo = (texto)=>{ document.getElementById('modal').innerHTML=''; toast(texto,'error'); return false; };
+  let datos;
+  try{ datos = await buscarTurnoCerrado(k); }   // puede estar en el documento principal o en un archivo mensual
+  catch(e){ return fallo('No se pudo reabrir el turno: '+msgError(e)); }
+  if(!datos) return fallo('Ese turno ya no figura como cerrado');
+  const borrador = {mediciones:datos.mediciones||[], pagos:datos.pagos||{}, precios:datos.precios||{}, cuentaCorriente:datos.cuentaCorriente||[], user:datos.cerradoPor, fecha:datos.fecha, turno:datos.turno, reabierto:ahoraAR().fk+' '+ahoraAR().hhmm};
+  const rb = await fbActualizar('draftActual', (d)=>{
+    d = (d && typeof d==='object' && !Array.isArray(d)) ? d : {};
+    d[k] = borrador; return d;
+  });
+  if(!rb.ok) return fallo('No se pudo reabrir el turno (no se pudo preparar el borrador): '+rb.error);
+  const quitado = await quitarTurnoCerrado(k, datos);
+  if(!quitado.ok){
+    // El turno sigue cerrado; el borrador que se preparó no molesta (manda el cierre)
+    return fallo('No se pudo reabrir el turno: '+(quitado.error||''));
   }
-  const quitado = await quitarTurnoCerrado(k);
-  if(!quitado.ok && datos){
-    document.getElementById('modal').innerHTML='';
-    toast('No se pudo reabrir el turno: '+(quitado.error||''),'error');
-    return;
+  // El turno ya salió de los cerrados: sus datos TIENEN que estar en el borrador. Si en el
+  // medio otra pantalla lo tocó (por ejemplo, alguien borró ese turno justo ahora), se repone.
+  const borradorTxt = JSON.stringify(borrador);
+  const rc = await fbActualizar('draftActual', (d)=>{
+    d = (d && typeof d==='object' && !Array.isArray(d)) ? d : {};
+    if(d[k]!==undefined) return fbCancelar({estaba:true});      // sigue ahí (o ya lo están editando): no se toca
+    d[k] = borrador; return d;
+  });
+  if(!rc.ok && !rc.cancelado){
+    // No se pudo confirmar: se devuelve el turno a los cerrados para no dejarlo en el aire
+    await fbActualizar(quitado.donde, (v)=>{ v = (v && typeof v==='object' && !Array.isArray(v)) ? v : {}; if(v[k]) return fbCancelar({}); v[k] = datos; return v; });
+    return fallo('No se pudo reabrir el turno: '+rc.error);
   }
+  delete _cerradosAca[k];
+  _huellaBorr[k] = borradorTxt;
+  if(turnosCerrados && turnosCerrados[k]){ turnosCerrados = Object.assign({}, turnosCerrados); delete turnosCerrados[k]; }
   document.getElementById('modal').innerHTML='';
   toast('✓ Turno reabierto — sus datos siguen cargados','success');
-  renderAdmContent();
+  if(!sinRepintar) renderAdmContent();
+  return true;
 }
 // Editar un turno ya cerrado: lo reabre y abre la planilla lista para corregir, de una.
 function editarTurnoCerrado(k, num){
@@ -2596,16 +3659,19 @@ function editarTurnoCerrado(k, num){
     </div>`;
 }
 async function confirmarEditarTurno(k){
-  const cerrados = await fbLoad('turnosCerrados') || {};
-  const datos = cerrados[k];
+  let datos = null;
+  try{ datos = await buscarTurnoCerrado(k); }
+  catch(e){ document.getElementById('modal').innerHTML=''; toast('No se pudo abrir el turno: '+msgError(e),'error'); return; }
   // Guardamos fecha y turno ANTES de reabrir, para poder abrir esa misma planilla después
   const fk = datos ? (datos.fk || fechaAFk(datos.fecha)) : null;
   const ti = (datos && datos.turno) ? tiFromNombre(datos.turno) : null;
-  await confirmarReabrir(k);
+  const ok = await confirmarReabrir(k, true);
+  if(!ok){ renderAdmContent(); return; }
   if(fk && ti!=null){
     await abrirPlanillaAdmin(fk, ti);
   } else {
     toast('Turno reabierto — abrilo desde "Cargar turno" para editarlo','success');
+    renderAdmContent();
   }
 }
 function borrarTurno(k, num){
@@ -2613,7 +3679,7 @@ function borrarTurno(k, num){
     <div class="modal-overlay">
       <div class="modal">
         <h2 style="color:#A32D2D"><i class="ti ti-trash"></i> ¿Borrar turno?</h2>
-        <p>Se eliminará por completo la planilla <strong>${pStr(num)}</strong> — lecturas, precios, pagos y cuenta corriente de ese turno. No se puede deshacer.</p>
+        <p>Se eliminará la planilla <strong>${pStr(num)}</strong> — lecturas, precios, pagos y cuenta corriente de ese turno. Queda en la <strong>Papelera</strong> (pestaña Turnos cerrados) por si hay que recuperarla.</p>
         <div class="modal-btns">
           <button class="btn" onclick="document.getElementById('modal').innerHTML=''">Cancelar</button>
           <button class="btn btn-danger" onclick="confirmarBorrar('${k}')">Borrar todo</button>
@@ -2621,25 +3687,66 @@ function borrarTurno(k, num){
       </div>
     </div>`;
 }
+const PAPELERA_MAX = 40;
+// Borra un turno cerrado. Antes de sacarlo, queda copiado en la papelera: si se borró el
+// que no era, se recupera con un clic.
 async function confirmarBorrar(k){
-  // Lo saca de donde esté: del mes en curso o del archivo mensual, si ya se archivó
-  const quitado = await quitarTurnoCerrado(k);
-  if(!quitado.ok){
-    document.getElementById('modal').innerHTML='';
-    toast('No se pudo borrar el turno: '+(quitado.error||''),'error');
-    return;
-  }
-  const draftLimpio = await fbLoad('draftActual') || {};
-  delete draftLimpio[k]; // borrar el turno borra también su borrador
-  await fbSave('draftActual', draftLimpio);
+  const fallo = (texto)=>{ document.getElementById('modal').innerHTML=''; toast(texto,'error'); return false; };
+  let datos;
+  try{ datos = await buscarTurnoCerrado(k); }
+  catch(e){ return fallo('No se pudo borrar el turno: '+msgError(e)); }
+  if(!datos) return fallo('No se pudo borrar el turno: no se encontró');
+  const cuando = ahoraAR().fk+' '+ahoraAR().hhmm;
+  const rp = await fbActualizar('papelera', (p)=>{
+    let items = (p && Array.isArray(p.items)) ? p.items.filter(x=>x && x.k) : [];
+    items = items.filter(x=>!(x.k===k && JSON.stringify(x.turno)===JSON.stringify(datos)));   // sin duplicar si se reintenta
+    return {items:[{k, turno:datos, por:currentUser?currentUser.name:'', cuando}].concat(items).slice(0, PAPELERA_MAX)};
+  });
+  if(!rp.ok) return fallo('No se pudo borrar el turno: '+rp.error);
+  const quitado = await quitarTurnoCerrado(k, datos);
+  if(!quitado.ok) return fallo('No se pudo borrar el turno: '+(quitado.error||''));
+  // borrar el turno borra también su borrador (si esto falla no pasa nada: queda un borrador suelto)
+  await fbActualizar('draftActual', (d)=>{
+    if(!d || typeof d!=='object' || d[k]===undefined) return fbCancelar({});
+    if(d[k] && d[k].reabierto) return fbCancelar({});   // otra pantalla lo está reabriendo en este momento: ese borrador es suyo
+    delete d[k]; return d;
+  });
+  if(turnosCerrados && turnosCerrados[k]){ turnosCerrados = Object.assign({}, turnosCerrados); delete turnosCerrados[k]; }
   document.getElementById('modal').innerHTML='';
-  toast('Turno eliminado','error');
+  toast('Turno eliminado (quedó en la papelera)','error');
+  renderAdmContent();
+  return true;
+}
+// Devuelve a los turnos cerrados uno que estaba en la papelera.
+async function restaurarDePapelera(k, cuando){
+  let p;
+  try{ p = await leerOError('papelera'); }catch(e){ toast('No se pudo recuperar: '+msgError(e),'error'); return; }
+  const item = ((p && Array.isArray(p.items)) ? p.items : []).find(x=>x && x.k===k && (x.cuando||'')===cuando);
+  if(!item){ toast('Ese turno ya no está en la papelera','error'); renderAdmContent(); return; }
+  try{ if(await buscarTurnoCerrado(k)){ toast(`Ya hay una planilla ${pStr(parseInt(k.slice(1),10))} cerrada: borrala o reabrila antes de recuperar esta`,'error'); return; } }
+  catch(e){ toast('No se pudo recuperar: '+msgError(e),'error'); return; }
+  const r = await fbActualizar('turnosCerrados', (v)=>{
+    v = (v && typeof v==='object' && !Array.isArray(v)) ? v : {};
+    if(v[k]) return fbCancelar({ocupado:true});
+    v[k] = item.turno; return v;
+  });
+  if(!r.ok){ toast(r.ocupado ? 'Ya hay una planilla cerrada con ese número' : 'No se pudo recuperar: '+r.error,'error'); return; }
+  await fbActualizar('papelera', (q)=>{
+    const items = (q && Array.isArray(q.items)) ? q.items : [];
+    return {items: items.filter(x=>!(x && x.k===k && (x.cuando||'')===cuando))};
+  });
+  toast('✓ Turno recuperado','success');
   renderAdmContent();
 }
 
 async function toggleBloqueo(uid){
-  bloqueados[uid] = !bloqueados[uid];
-  await fbSave('bloqueados', bloqueados);
+  // Se cambia SOLO el de este usuario, sobre lo que hay guardado en este momento
+  const r = await fbActualizar('bloqueados', (b)=>{
+    b = (b && typeof b==='object' && !Array.isArray(b)) ? b : {};
+    b[uid] = !b[uid]; return b;
+  });
+  if(!r.ok){ toast('No se pudo cambiar el bloqueo: '+r.error,'error'); return; }
+  bloqueados = r.datos;
   toast('✓ Actualizado','success');
   renderAdmContent();
 }
