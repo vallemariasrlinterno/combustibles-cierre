@@ -542,6 +542,133 @@ let kerosenoActivo=false; // interruptor único: precio + Surtidor 4 (Cara 7/8).
 let turnosCerrados={};
 let bloqueados={}; // se cargan desde Firebase; ningún usuario bloqueado por defecto
 
+// ═══════════════════════════════════════════════════
+// ARCHIVO MENSUAL DE TURNOS
+// Firestore no acepta documentos de más de 1 MB. A 3 turnos por día, 'turnosCerrados'
+// llegaría al tope en pocos meses y los cierres empezarían a fallar. Por eso los turnos
+// de meses ya pasados se mueven a un documento por mes ('turnosCerrados_2026_12') y el
+// principal queda solo con lo reciente, que es lo que se usa todos los días.
+// Regla de oro del archivado: NUNCA se saca un turno del principal sin haber confirmado,
+// releyendo, que quedó guardado en su archivo.
+// ═══════════════════════════════════════════════════
+const MESES_EN_VIVO = 2;              // el mes en curso y el anterior quedan en el principal
+const TOPE_ARCHIVAR = 600 * 1024;     // a partir de este tamaño el cierre archiva lo viejo
+
+function docDelMes(fk){ return 'turnosCerrados_' + String(fk).slice(0,7).replace('-','_'); }
+// Primer día del mes a partir del cual los turnos se quedan en el documento principal
+function fkLimiteEnVivo(fkHoy){
+  const [y,m] = String(fkHoy).split('-').map(Number);
+  const d = new Date(Date.UTC(y, m-1-(MESES_EN_VIVO-1), 1));
+  return d.getUTCFullYear()+'-'+String(d.getUTCMonth()+1).padStart(2,'0')+'-01';
+}
+let _cacheArchivo = {};               // doc -> turnos, para no pedir dos veces lo mismo
+function olvidarCacheArchivo(){ _cacheArchivo = {}; }
+async function mesesArchivados(){
+  const idx = await fbLoad('turnosArchivo');
+  return (idx && Array.isArray(idx.meses)) ? idx.meses : [];
+}
+async function cargarArchivoMes(doc){
+  if(_cacheArchivo[doc] !== undefined) return _cacheArchivo[doc];
+  const d = await fbLoad(doc);
+  _cacheArchivo[doc] = d || {};
+  return _cacheArchivo[doc];
+}
+// Todos los turnos: el documento principal más los archivos mensuales que hagan falta.
+// Si se pasan fechas, solo trae los meses de ese rango; si no, trae todo.
+async function cargarTurnosHistorico(fkDesde, fkHasta){
+  const vivos = await fbLoad('turnosCerrados') || {};
+  let meses = await mesesArchivados();
+  if(fkDesde || fkHasta){
+    const d = (fkDesde||'0000-00').slice(0,7).replace('-','_');
+    const h = (fkHasta||'9999-99').slice(0,7).replace('-','_');
+    meses = meses.filter(m => m >= d && m <= h);
+  }
+  if(!meses.length) return vivos;
+  const partes = await Promise.all(meses.map(m => cargarArchivoMes('turnosCerrados_'+m)));
+  return Object.assign({}, ...partes, vivos); // lo vivo pisa al archivo, nunca al revés
+}
+// Mueve a su archivo mensual los turnos de meses ya cerrados. Devuelve cuántos movió.
+async function archivarTurnosViejos(){
+  const vivos = await fbLoad('turnosCerrados') || {};
+  const limite = fkLimiteEnVivo(ahoraAR().fk);
+  const porMes = {};
+  Object.entries(vivos).forEach(([k,v])=>{
+    if(!v || !v.fk || !/^T\d+$/.test(k)) return;
+    if(v.fk >= limite) return;                       // reciente: se queda donde está
+    const doc = docDelMes(v.fk);
+    (porMes[doc] = porMes[doc] || {})[k] = v;
+  });
+  const docs = Object.keys(porMes);
+  if(!docs.length) return {movidos:0, meses:[]};
+
+  const archivadosOk = [];
+  for(const doc of docs){
+    const yaEstaba = await fbLoad(doc) || {};
+    const juntos = {...yaEstaba, ...porMes[doc]};
+    const guardado = await fbSave(doc, juntos);
+    if(!guardado.ok){ console.warn('No se pudo archivar', doc, guardado.error); continue; }
+    // Releer y confirmar que están TODOS antes de sacarlos del principal
+    _cacheArchivo[doc] = undefined;
+    const confirmado = await fbLoad(doc) || {};
+    const faltan = Object.keys(porMes[doc]).filter(k => !confirmado[k]);
+    if(faltan.length){ console.warn('El archivo', doc, 'no quedó completo; no saco nada'); continue; }
+    archivadosOk.push(doc);
+  }
+  if(!archivadosOk.length) return {movidos:0, meses:[], error:'no se pudo archivar ningún mes'};
+
+  // Recién ahora se sacan del principal. Se relee por si alguien cerró un turno mientras tanto.
+  const actuales = await fbLoad('turnosCerrados') || {};
+  let movidos = 0;
+  archivadosOk.forEach(doc => Object.keys(porMes[doc]).forEach(k => { if(actuales[k]){ delete actuales[k]; movidos++; } }));
+  const limpio = await fbSave('turnosCerrados', actuales);
+  if(!limpio.ok) return {movidos:0, meses:[], error:limpio.error};
+
+  // Índice de meses archivados, para saber qué documentos existen
+  const idx = await fbLoad('turnosArchivo') || {};
+  const meses = new Set(Array.isArray(idx.meses) ? idx.meses : []);
+  archivadosOk.forEach(doc => meses.add(doc.replace('turnosCerrados_','')));
+  await fbSave('turnosArchivo', {meses:[...meses].sort(), actualizado:ahoraAR().fk});
+  olvidarCacheArchivo();
+  turnosCerrados = actuales;
+  return {movidos, meses:archivadosOk.map(d=>d.replace('turnosCerrados_',''))};
+}
+// Baja TODO a un archivo, para tener una copia fuera de la plataforma. Es el respaldo
+// que se puede guardar en Drive o en una compu: si la base se pierde, esto la reconstruye.
+async function descargarRespaldo(){
+  try{
+    toast('Armando el respaldo…','');
+    const todos = await cargarTurnosHistorico();
+    const datos = {
+      estacion: 'Valle María — Combustibles Cierre',
+      generado: ahoraAR().fk + ' ' + ahoraAR().hhmm,
+      turnos: todos,
+      cantidadTurnos: Object.keys(todos).filter(k=>/^T\d+$/.test(k)).length,
+      precios: precios,
+      borradores: await fbLoad('draftActual') || {},
+      cobranzas: await fbLoad('cobranzas') || {},
+      mesesArchivados: await mesesArchivados(),
+    };
+    const txt = JSON.stringify(datos, null, 1);
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(new Blob([txt], {type:'application/json'}));
+    a.download = `respaldo-combustibles-${ahoraAR().fk}.json`;
+    document.body.appendChild(a); a.click(); a.remove();
+    toast(`✓ Respaldo de ${datos.cantidadTurnos} turnos descargado`,'success');
+  }catch(e){
+    console.warn('descargarRespaldo:', e);
+    toast('No se pudo armar el respaldo: '+((e&&e.message)||e),'error');
+  }
+}
+// Después de cerrar: si el documento está creciendo, archivar. No frena el cierre.
+async function archivarSiHaceFalta(cerrados){
+  try{
+    const bytes = JSON.stringify(cerrados||{}).length;
+    if(bytes < TOPE_ARCHIVAR) return;
+    const r = await archivarTurnosViejos();
+    if(r.movidos) console.log('Archivados', r.movidos, 'turnos en', r.meses.join(', '));
+  }catch(e){ console.warn('archivarSiHaceFalta:', e); }
+}
+
 function showScreen(id){document.querySelectorAll('.screen').forEach(s=>s.classList.remove('active'));document.getElementById('screen-'+id).classList.add('active');}
 function toast(msg,type){const t=document.getElementById('toast');t.textContent=msg;t.className='show '+(type||'');setTimeout(()=>t.className='',2600);}
 
@@ -1699,6 +1826,12 @@ async function cerrarTurno(){
     planilla:T.num, fecha:T.fecha, fk:T.fk, turno:T.nombre, cerradoPor:currentUser.name, hora:ahoraAR().hhmm,
     mediciones, precios: {...precios}, pagos: {...pagos}, cuentaCorriente: [...cuentaCorriente], porProducto, totalCombustibles, totalPagos, diferencia
   };
+  // Copia de seguridad del estado ANTERIOR, antes de pisarlo. Si una escritura rompe el
+  // documento, acá queda cómo estaba hasta el cierre anterior.
+  const previos = {};
+  Object.keys(cerrados).forEach(k=>{ if(k!==`T${T.num}`) previos[k]=cerrados[k]; });
+  await fbSave('turnosCerrados_respaldo', {turnos:previos, hecho:ahoraAR().fk+' '+ahoraAR().hhmm, antesDe:T.num});
+
   const guardado = await fbSave('turnosCerrados', cerrados);
   if(!guardado.ok){
     // No se guardó: el borrador NO se toca, así no se pierde nada de lo cargado.
@@ -1726,6 +1859,7 @@ async function cerrarTurno(){
   document.getElementById('modal').innerHTML='';
   toast('✓ Turno '+pStr(T.num)+' cerrado','success');
   renderOperador();
+  archivarSiHaceFalta(cerrados); // sin await: el cierre ya terminó, esto va por detrás
 }
 
 // ═══════════════════════════════════════════════════
@@ -1746,7 +1880,7 @@ function showAdm(sec, el){
 async function renderAdmContent(){
   const el=document.getElementById('adm-content');
   if(admSection==='resumen'){
-    const cerrados = await fbLoad('turnosCerrados') || {};
+    const cerrados = await cargarTurnosHistorico(admFk||T.fk, admFk||T.fk) || {};
     turnosCerrados = cerrados;
     if(!admFk) admFk = T.fk;
     const fk = admFk;
@@ -1814,14 +1948,15 @@ async function renderAdmContent(){
       </div>
       <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:8px">${turnoCards}</div>`;
   } else if(admSection==='turnos'){
-    const cerrados = await fbLoad('turnosCerrados') || {};
+    const cerrados = await cargarTurnosHistorico() || {};
+    turnosCerrados = cerrados; // así el PDF encuentra también los turnos archivados
     const lista = turnosValidos(cerrados).sort((a,b)=>b.planilla-a.planilla);
     el.innerHTML = renderReporteRango(cerrados) +
-      `<div class="card"><div class="section-title"><i class="ti ti-clock"></i> Turnos cerrados</div><div class="table-wrap"><table><thead><tr><th>Planilla</th><th>Fecha</th><th>Turno</th><th>Cerró</th><th>Hora</th><th>Combustibles</th><th>Pagos</th><th>Diferencia</th><th></th></tr></thead><tbody>
+      `<div class="card"><div class="section-title" style="justify-content:space-between"><span><i class="ti ti-clock"></i> Turnos cerrados <span style="font-weight:400;color:#6b7280">— ${lista.length}</span></span><button class="btn btn-sm" onclick="descargarRespaldo()" title="Baja un archivo con todos los turnos, para guardarlo fuera de la plataforma"><i class="ti ti-download"></i> Descargar respaldo</button></div><div class="table-wrap"><table><thead><tr><th>Planilla</th><th>Fecha</th><th>Turno</th><th>Cerró</th><th>Hora</th><th>Combustibles</th><th>Pagos</th><th>Diferencia</th><th></th></tr></thead><tbody>
       ${lista.map(c=>`<tr><td>${pStr(c.planilla)}</td><td>${c.fecha}</td><td><span class="badge badge-${c.turno}">${c.turno}</span></td><td>${c.cerradoPor}</td><td>${c.hora}</td><td>$${c.totalCombustibles.toLocaleString('es-AR',{maximumFractionDigits:0})}</td><td>$${c.totalPagos.toLocaleString('es-AR',{maximumFractionDigits:0})}</td><td class="${c.diferencia<0?'diff-bad':'diff-ok'}">${c.diferencia<0?'-':c.diferencia>0?'+':''}$${Math.abs(c.diferencia).toLocaleString('es-AR',{maximumFractionDigits:0})}</td><td style="white-space:nowrap"><button class="btn btn-sm" onclick="imprimirTurno(${c.planilla})" title="Exportar PDF"><i class="ti ti-file-download"></i> PDF</button> <button class="btn btn-sm" style="color:#185FA5;border-color:#185FA5" onclick="editarTurnoCerrado('T${c.planilla}',${c.planilla})" title="Reabrir y editar"><i class="ti ti-pencil"></i> Editar</button> <button class="btn btn-sm" style="color:#A32D2D;border-color:#A32D2D" onclick="borrarTurno('T${c.planilla}',${c.planilla})" title="Borrar turno"><i class="ti ti-trash"></i></button></td></tr>`).join('') || '<tr><td colspan="9" style="text-align:center;color:#9ca3af">Sin turnos cerrados todavía</td></tr>'}
     </tbody></table></div></div>`;
   } else if(admSection==='cargar'){
-    const cerrados = await fbLoad('turnosCerrados') || {};
+    const cerrados = await cargarTurnosHistorico() || {};
     turnosCerrados = cerrados;
     if(!window._cargarFk) window._cargarFk = T.fk;
     const fk = window._cargarFk;
@@ -1867,7 +2002,7 @@ async function renderAdmContent(){
       <div class="table-wrap"><table><thead><tr><th>Planilla</th><th>Turno</th><th>Estado</th><th></th></tr></thead><tbody>${filas}</tbody></table></div>
     </div>`;
   } else if(admSection==='ctacte'){
-    const cerrados = await fbLoad('turnosCerrados') || {};
+    const cerrados = await cargarTurnosHistorico(ccDesde, ccHasta) || {};
     turnosCerrados = cerrados;
     const cobranzas = await fbLoad('cobranzas') || [];
     const MIN='2026-07-10';
@@ -1940,7 +2075,7 @@ async function renderAdmContent(){
       </tbody></table></div>
     </div>`;
   } else if(admSection==='litros'){
-    const cerrados = await fbLoad('turnosCerrados') || {};
+    const cerrados = await cargarTurnosHistorico(ltDesde, ltHasta) || {};
     turnosCerrados = cerrados;
     const MIN='2026-07-10';
     if(!ltDesde) ltDesde=MIN;
@@ -2392,7 +2527,7 @@ function reabrirTurno(k, num){
     </div>`;
 }
 async function confirmarReabrir(k){
-  const cerrados = await fbLoad('turnosCerrados') || {};
+  const cerrados = await cargarTurnosHistorico() || {};
   const datos = cerrados[k];
   if(datos){
     // Restaurar los datos del turno al borrador ANTES de sacarlo de cerrados,
