@@ -632,6 +632,40 @@ async function archivarTurnosViejos(){
   turnosCerrados = actuales;
   return {movidos, meses:archivadosOk.map(d=>d.replace('turnosCerrados_',''))};
 }
+// Busca un turno esté donde esté: en el documento del mes en curso o en un archivo mensual.
+async function buscarTurnoCerrado(k){
+  const vivos = await fbLoad('turnosCerrados') || {};
+  if(vivos[k]) return vivos[k];
+  for(const m of await mesesArchivados()){
+    const a = await cargarArchivoMes('turnosCerrados_'+m);
+    if(a && a[k]) return a[k];
+  }
+  return null;
+}
+// Lo saca de donde esté. Importante: escribe SOLO en el documento donde estaba, nunca
+// vuelca el histórico entero en el principal (eso desarmaría el archivo).
+async function quitarTurnoCerrado(k){
+  const vivos = await fbLoad('turnosCerrados') || {};
+  if(vivos[k]){
+    delete vivos[k];
+    const r = await fbSave('turnosCerrados', vivos);
+    if(!r.ok) return {ok:false, error:r.error};
+    turnosCerrados = vivos;
+    return {ok:true, donde:'turnosCerrados'};
+  }
+  for(const m of await mesesArchivados()){
+    const doc = 'turnosCerrados_'+m;
+    const a = await fbLoad(doc) || {};
+    if(a[k]){
+      delete a[k];
+      const r = await fbSave(doc, a);
+      if(!r.ok) return {ok:false, error:r.error};
+      _cacheArchivo[doc] = a;
+      return {ok:true, donde:doc};
+    }
+  }
+  return {ok:false, error:'no se encontró el turno'};
+}
 // Baja TODO a un archivo, para tener una copia fuera de la plataforma. Es el respaldo
 // que se puede guardar en Drive o en una compu: si la base se pierde, esto la reconstruye.
 async function descargarRespaldo(){
@@ -2527,8 +2561,8 @@ function reabrirTurno(k, num){
     </div>`;
 }
 async function confirmarReabrir(k){
-  const cerrados = await cargarTurnosHistorico() || {};
-  const datos = cerrados[k];
+  // El turno puede estar en el documento del mes o en un archivo mensual
+  const datos = await buscarTurnoCerrado(k);
   if(datos){
     // Restaurar los datos del turno al borrador ANTES de sacarlo de cerrados,
     // para que al reabrirlo aparezca todo cargado y editable (no vacío).
@@ -2536,9 +2570,12 @@ async function confirmarReabrir(k){
     draft[k] = {mediciones:datos.mediciones||[], pagos:datos.pagos||{}, precios:datos.precios||{}, cuentaCorriente:datos.cuentaCorriente||[], user:datos.cerradoPor, fecha:datos.fecha, turno:datos.turno};
     await fbSave('draftActual', draft);
   }
-  delete cerrados[k];
-  await fbSave('turnosCerrados', cerrados);
-  turnosCerrados = cerrados;
+  const quitado = await quitarTurnoCerrado(k);
+  if(!quitado.ok && datos){
+    document.getElementById('modal').innerHTML='';
+    toast('No se pudo reabrir el turno: '+(quitado.error||''),'error');
+    return;
+  }
   document.getElementById('modal').innerHTML='';
   toast('✓ Turno reabierto — sus datos siguen cargados','success');
   renderAdmContent();
@@ -2585,13 +2622,16 @@ function borrarTurno(k, num){
     </div>`;
 }
 async function confirmarBorrar(k){
-  const cerrados = await fbLoad('turnosCerrados') || {};
-  delete cerrados[k];
-  await fbSave('turnosCerrados', cerrados);
+  // Lo saca de donde esté: del mes en curso o del archivo mensual, si ya se archivó
+  const quitado = await quitarTurnoCerrado(k);
+  if(!quitado.ok){
+    document.getElementById('modal').innerHTML='';
+    toast('No se pudo borrar el turno: '+(quitado.error||''),'error');
+    return;
+  }
   const draftLimpio = await fbLoad('draftActual') || {};
   delete draftLimpio[k]; // borrar el turno borra también su borrador
   await fbSave('draftActual', draftLimpio);
-  turnosCerrados = cerrados;
   document.getElementById('modal').innerHTML='';
   toast('Turno eliminado','error');
   renderAdmContent();
