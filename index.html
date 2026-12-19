@@ -48,6 +48,7 @@ tr:last-child td{border-bottom:none}
 .metrics{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:12px;margin-bottom:1rem}
 .metric{background:#fff;border:1px solid #e5e7eb;border-radius:10px;padding:.875rem;text-align:center}
 .metric-val{font-size:20px;font-weight:600}.metric-lbl{font-size:11px;color:#6b7280;margin-top:3px}
+.turno-card{border:1px solid #e5e7eb;border-radius:10px;padding:.875rem;text-align:center;background:#fff}
 .login-wrap{max-width:420px;margin:3.5rem auto;padding:0 1rem}
 .brand-wrap{text-align:center;margin-bottom:1.75rem}
 .brand-logo{font-size:40px;line-height:1}
@@ -139,6 +140,27 @@ const FB_BASE_NOCHERO = `https://firestore.googleapis.com/v1/projects/${FB_PROJE
 //     en vez de suponerlo.
 // ═══════════════════════════════════════════════════
 let FB_TIMEOUT_MS = 20000;            // un pedido que no responde se corta a los 20 segundos
+// ── Capacidad ── Firestore admite hasta 1 MiB (1.048.576 bytes) por documento. Cada vez que se
+// lee un documento entero se anota cuánto pesa, para avisar con tiempo (en el panel del
+// administrador) si alguno se acerca al tope. No hace ningún pedido de más.
+const TOPE_DOCUMENTO = 1048576;
+const AVISO_CAPACIDAD = 0.70;         // desde el 70% del tope se avisa en el panel del administrador
+const _pesoDoc = {};                  // 'combustible/turnosCerrados' → bytes
+function pesoUtf8(s){
+  let n = 0;
+  for(let i=0;i<s.length;i++){
+    const c = s.charCodeAt(i);
+    if(c<0x80) n++; else if(c<0x800) n+=2; else if(c>=0xD800 && c<=0xDBFF){ n+=4; i++; } else n+=3;
+  }
+  return n;
+}
+function anotarPeso(docName, base, texto){
+  try{ if(typeof texto==='string') _pesoDoc[String(base||FB_BASE).split('/').pop()+'/'+docName] = pesoUtf8(texto); }catch(e){}
+}
+function documentosCercaDelTope(){
+  return Object.keys(_pesoDoc).map(d=>({doc:d, bytes:_pesoDoc[d], parte:_pesoDoc[d]/TOPE_DOCUMENTO}))
+    .filter(x=>x.parte >= AVISO_CAPACIDAD).sort((a,b)=>b.bytes-a.bytes);
+}
 let FB_ESPERAS = [500, 1500];         // pausas antes de reintentar un pedido que falló por la red
 let _precondicionesSirven = true;     // si la base no aceptara escrituras condicionales, se comprueba a mano
 let _desfaseReloj = 0;                // hora real (la del servidor) menos la de esta computadora, en ms
@@ -195,6 +217,7 @@ async function fbLeerUnaVez(docName, base){
     try{ datos = JSON.parse(val); }
     catch(e){ return {ok:false, transitorio:false, danado:true, error:'el documento "'+docName+'" está dañado y no se puede leer'}; }
   }
+  anotarPeso(docName, base, val);
   return {ok:true, existe:true, datos, version:r.json.updateTime||null, texto:(typeof val==='string' ? val : null)};
 }
 async function fbLeer(docName, base){
@@ -468,7 +491,7 @@ const TURNOS=['mañana','tarde','noche'];
 
 // Versión de la plataforma. Se sube en CADA publicación: así una pantalla que quedó abierta
 // se entera de que hay una versión nueva y se actualiza sola (ver buscarActualizacion).
-const APP_VERSION = '2026.12.19.1';
+const APP_VERSION = '2026.12.19.2';
 // Identifica a ESTA pantalla (esta pestaña, desde que se abrió) entre todas las que estén usando la plataforma
 const SESION = Math.random().toString(36).slice(2) + Date.now().toString(36);
 
@@ -662,12 +685,43 @@ function diffDiasFk(fk1, fk2){
 function planillaNum(diffDays, ti){
   if(diffDays<0) return null; // antes del arranque no hay planilla
   if(diffDays===0){ if(ti<START_TI) return null; return P0+(ti-START_TI); }
+  const fk=fkMasDias(FK_INICIO, diffDays);
+  if(esSinActividad(fk, ti)) return null;        // noche con guardia policial: ese turno no existe y no lleva número
   const turnosDia0=3-START_TI;
-  return P0+turnosDia0+(diffDays-1)*3+ti;
+  // Las noches sin actividad anteriores no gastaron número: el papel sigue de corrido
+  return P0+turnosDia0+(diffDays-1)*3+ti - nochesSinActividadAntes(fk);
+}
+function fkMasDias(fk, n){
+  const d=new Date(fk+'T12:00:00'); d.setDate(d.getDate()+n);
+  return d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0');
 }
 function fkAyer(fk){
   const d=new Date(fk+'T12:00:00'); d.setDate(d.getDate()-1);
   return d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0');
+}
+function fkManana(fk){
+  const d=new Date(fk+'T12:00:00'); d.setDate(d.getDate()+1);
+  return d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0');
+}
+// ═══ Noches sin actividad ═══
+// El 24 y el 31 de diciembre, de 22 a 6, la estación queda con guardia policial y no trabaja
+// nadie. Ese turno NO EXISTE: no tiene planilla y no lleva número (definido por Pablo el
+// 19/12/2026: "el 24 a las 14 es previo al 25 a las 6"). En el papel, la mañana del 25 lleva el
+// número siguiente al de la tarde del 24. Para la plataforma:
+//   · la numeración saltea ese turno (24/12/2026 tarde = 19769 → 25/12 mañana = 19770);
+//   · el relevo es directo de la tarde a la mañana siguiente, y dura toda esa noche;
+//   · nadie cae en una planilla "de la noche" (antes, el que abría el 25 a las 6 podía quedar
+//     cargando en la planilla de la noche del 24, que nadie había cerrado).
+// Si un año se trabajara alguna de esas noches, hay que sacarla de esta lista ANTES de esa fecha
+// (cambia la numeración de ahí en adelante). Stock Nochero tiene la misma lista: van juntas.
+const NOCHES_SIN_ACTIVIDAD = ['12-24', '12-31'];        // mes-día del turno NOCHE que no se trabaja (todos los años)
+function esSinActividad(fk, ti){ return ti===2 && NOCHES_SIN_ACTIVIDAD.indexOf(String(fk||'').slice(5)) >= 0; }
+// Cuántas noches sin actividad hubo desde el arranque hasta el día ANTERIOR a fk (las que ya no gastaron número)
+function nochesSinActividadAntes(fk){
+  let n=0;
+  const y0=Number(FK_INICIO.slice(0,4)), y1=Number(String(fk).slice(0,4));
+  for(let y=y0;y<=y1;y++) NOCHES_SIN_ACTIVIDAD.forEach(md=>{ const g=y+'-'+md; if(g>=FK_INICIO && g<fk) n++; });
+  return n;
 }
 function armarTurno(fk, ti){
   const diff=diffDiasFk(FK_INICIO, fk);
@@ -680,16 +734,30 @@ function armarTurno(fk, ti){
 function turnoActual(){
   const ar=ahoraAR();
   const m=ar.hora*60+ar.min;
-  if(m < 435) return armarTurno(fkAyer(ar.fk), 2);   // antes de 7:15 -> noche de ayer
-  if(m < 915) return armarTurno(ar.fk, 0);           // hasta 15:15 -> mañana
-  if(m < 1395) return armarTurno(ar.fk, 1);          // hasta 23:15 -> tarde
-  return armarTurno(ar.fk, 2);                       // desde 23:15 -> noche
+  let fk=ar.fk, ti;
+  if(m < 435){ fk=fkAyer(ar.fk); ti=2; }             // antes de 7:15 -> noche de ayer
+  else if(m < 915) ti=0;                             // hasta 15:15 -> mañana
+  else if(m < 1395) ti=1;                            // hasta 23:15 -> tarde
+  else ti=2;                                         // desde 23:15 -> noche
+  if(esSinActividad(fk, ti)) return armarTurno(fkManana(fk), 0);   // noche sin actividad: lo que sigue es la mañana
+  return armarTurno(fk, ti);
+}
+// Si AHORA es una noche sin actividad (desde las 21:45 de ese día hasta las 7:15 del siguiente),
+// devuelve la fecha de esa noche; si no, null.
+function nocheSinActividadAhora(){
+  const ar=ahoraAR();
+  const m=ar.hora*60+ar.min;
+  const fk = (m>=1305) ? ar.fk : (m<435 ? fkAyer(ar.fk) : null);
+  return (fk && esSinActividad(fk, 2)) ? fk : null;
 }
 // Ventanas de cambio de turno: 5:45-7:15 / 13:45-15:15 / 21:45-23:15.
 // En ese lapso conviven el turno saliente (cerrando) y el entrante (arrancando).
 function ventanaCambio(){
   const ar=ahoraAR();
   const m=ar.hora*60+ar.min;
+  // Noche sin actividad: el relevo es de la tarde a la mañana siguiente, y dura toda la noche
+  const fkNoche = nocheSinActividadAhora();
+  if(fkNoche) return {saliente:armarTurno(fkNoche,1), entrante:armarTurno(fkManana(fkNoche),0), sinNoche:true};
   if(m>=345 && m<435)  return {saliente:armarTurno(fkAyer(ar.fk),2), entrante:armarTurno(ar.fk,0)}; // 5:45-7:15
   if(m>=825 && m<915)  return {saliente:armarTurno(ar.fk,0), entrante:armarTurno(ar.fk,1)};          // 13:45-15:15
   if(m>=1305 && m<1395) return {saliente:armarTurno(ar.fk,1), entrante:armarTurno(ar.fk,2)};         // 21:45-23:15
@@ -719,7 +787,8 @@ function planillasDia(fk){
   return TURNOS.map((_,ti)=>({
     ti, nombre:TURNOS[ti],
     num:planillaNum(diff,ti),
-    k:planillaNum(diff,ti)?`T${planillaNum(diff,ti)}`:null
+    k:planillaNum(diff,ti)?`T${planillaNum(diff,ti)}`:null,
+    sinActividad:esSinActividad(fk,ti)
   }));
 }
 // Devuelve el jueves (YYYY-MM-DD) que inicia la semana que contiene a fk
@@ -1136,6 +1205,9 @@ function pintarLoginInfo(){
   if(desfaseAplicado()){
     aviso = `<div class="alert alert-warning" style="margin-top:10px;text-align:left"><i class="ti ti-clock"></i><span>El reloj de esta computadora está mal: marca las <strong>${hhmmAR(Date.now())}</strong> y son las <strong>${t.hora}</strong>. La plataforma usa la hora real, pero conviene corregirlo.</span></div>`;
   }
+  if(nocheSinActividadAhora() && turnoActual().ti===0 && (ahoraAR().hora>=22 || ahoraAR().hora<6)){
+    aviso += `<div class="alert alert-info" style="margin-top:10px;text-align:left"><i class="ti ti-moon"></i><span>Esta noche no hay turno (guardia policial). La próxima planilla es la de la mañana.</span></div>`;
+  }
   el.innerHTML = `<strong style="font-size:15px;color:#1a1a1a">${t.hora} hs</strong><br>Turno <strong>${t.nombre}</strong> · ${t.fecha}<br>Planilla <strong>${pStr(t.num)}</strong>${aviso}<div style="font-size:11px;color:#b6bcc6;margin-top:8px">versión ${APP_VERSION}</div>`;
 }
 
@@ -1221,6 +1293,8 @@ window.addEventListener('beforeunload', (e)=>{ if(hayGuardadosPendientes()){ e.p
 let _reintento = null;
 let ESPERA_COLA_MS = 4000;
 async function abrirPlanilla(Tn){
+  // Un turno sin número no tiene planilla (antes del arranque, o una noche sin actividad): no se abre nada
+  if(!Tn || Tn.num==null){ document.getElementById('modal').innerHTML=''; toast('Ese turno no tiene planilla','error'); return false; }
   document.getElementById('modal').innerHTML = `<div class="modal-overlay"><div class="modal" style="max-width:320px"><p style="margin:0;font-size:14px;color:#374151"><i class="ti ti-refresh"></i> Cargando la planilla ${pStr(Tn.num)}…</p></div></div>`;
   await vaciarColaBorradores(ESPERA_COLA_MS);     // lo último que se tocó termina de subir antes de leer
   const r = await cargarEstadoTurno(Tn);
@@ -1305,8 +1379,10 @@ function usarEspejo(){
 
 // ═══ Admin: abrir cualquier planilla (desde el 10/7) para cargar, editar o reabrir ═══
 async function abrirPlanillaAdmin(fk, ti){
+  const t = armarTurno(fk, ti);
+  if(t.num==null){ toast(esSinActividad(fk, ti) ? 'Esa noche no se trabaja (guardia policial): no lleva planilla' : 'Ese turno no tiene planilla', 'error'); return false; }
   document.getElementById('op-user-badge').textContent = currentUser.name+' · Admin';
-  return abrirPlanilla(armarTurno(fk, ti));
+  return abrirPlanilla(t);
 }
 async function volverAlPanel(){
   document.getElementById('adm-mode-banner').innerHTML='';
@@ -1327,7 +1403,7 @@ function mostrarSelectorTurno(v){
     <div class="modal-overlay">
       <div class="modal" style="max-width:460px">
         <h2><i class="ti ti-clock"></i> Cambio de turno</h2>
-        <p style="margin-bottom:1rem">Estás en el horario de relevo. ¿Qué planilla querés abrir?</p>
+        <p style="margin-bottom:1rem">${v.sinNoche ? 'Esta noche no se trabaja (guardia policial): después de la tarde, la planilla que sigue es la de la mañana.' : 'Estás en el horario de relevo.'} ¿Qué planilla querés abrir?</p>
         <button class="btn" style="width:100%;margin-bottom:10px;padding:14px;text-align:left;border:2px solid #E9C46A;background:#FFF7E6" onclick="seleccionarTurno('${v.saliente.fk}',${v.saliente.ti})">
           <div style="font-weight:800;font-size:15px"><span class="badge badge-${v.saliente.nombre}">${v.saliente.nombre}</span> ${pStr(v.saliente.num)} · ${v.saliente.fecha}</div>
           <div style="font-size:12.5px;color:#92400E;margin-top:4px">Turno SALIENTE — todavía sin cerrar. Elegí esta opción para terminar de cargarlo y cerrarlo.</div>
@@ -3037,6 +3113,14 @@ let admFk=null; // fecha que se está mirando en Resumen (null = hoy)
 let rptDesde=null, rptHasta=null, rptTurnoDesde=0, rptTurnoHasta=2, rptMostrar=false;
 let rptMetrica='pesos', rptProducto='Todos';
 let ccDesde=null, ccHasta=null, ccClienteF='Todos', ccProductoF='Todos', ccOrden='fecha';
+// Desde qué fecha cuentan las DEUDAS de cuenta corriente (decisión de Pablo, 19/12/2026).
+// Lo cargado en turnos anteriores (la práctica de julio y septiembre y el 14/12) no se borra:
+// se sigue viendo en el detalle si se corre el filtro "Desde", pero no suma a la deuda de nadie.
+// Cuenta la fecha del TURNO (la planilla), no la de cada carga.
+const CC_INICIO_DEUDAS = '2026-12-15';
+// El detalle de operaciones muestra como mucho esta cantidad de filas (las primeras según el orden
+// elegido). Con los meses se juntan miles y la pantalla se pondría lenta; los totales cuentan todas.
+const CC_MAX_FILAS_DETALLE = 1000;
 let ltDesde=null, ltHasta=null, ltProductoF='Todos';
 function showAdm(sec, el){
   admSection=sec;
@@ -3065,10 +3149,68 @@ async function renderAdmContent(){
   const vigente = ()=> miVuelta===_renderAdmN;
   try{
     await _renderAdm(el, vigente);
+    if(vigente()){ const av = avisoCapacidadHtml(); if(av) el.insertAdjacentHTML('afterbegin', av); }
   }catch(e){
     console.warn('renderAdmContent:', e);
     if(vigente()) el.innerHTML = tarjetaErrorAdm(e);
   }
+}
+// ═══ Capacidad de la base ═══
+// Cada documento de Firestore admite hasta 1.024 KB. Los turnos se reparten solos en un documento
+// por mes, así que el principal no se llena; pero hay documentos que crecen siempre (los pagos de
+// cuenta corriente, las ventas y los cierres del Nochero). Este aviso aparece solo, con tiempo.
+function nombreDocumento(d){
+  const [col, doc] = String(d).split('/');
+  const m = /^turnosCerrados_(\d{4})_(\d{2})$/.exec(doc||'');
+  if(m) return 'Turnos cerrados de '+m[2]+'/'+m[1];
+  const N = {
+    'combustible/turnosCerrados':'Turnos cerrados (mes en curso y anterior)', 'combustible/draftActual':'Planillas empezadas y sin cerrar',
+    'combustible/cobranzas':'Pagos de cuenta corriente', 'combustible/papelera':'Papelera de turnos borrados',
+    'combustible/turnosCerrados_respaldo':'Respaldo de antes del último cierre',
+    'nochero/sales':'Ventas del Nochero', 'nochero/cierres':'Cierres del Nochero',
+  };
+  if(N[d]) return N[d];
+  if(/^turnosCerrados_respaldo_d\d$/.test(doc||'')) return 'Copia diaria de turnos cerrados';
+  if(/_respaldo_d\d$/.test(doc||'')) return 'Copia diaria del Nochero ('+doc.replace(/_respaldo_d\d$/,'')+')';
+  return (col==='nochero' ? 'Nochero: ' : '') + doc;
+}
+function avisoCapacidadHtml(){
+  const l = documentosCercaDelTope();
+  if(!l.length) return '';
+  return `<div class="card" id="aviso-capacidad" style="margin-bottom:1rem;background:#FAEEDA;border:1px solid #BA7517;color:#633806;font-size:13px;line-height:1.5">
+    <strong><i class="ti ti-alert-triangle"></i> Capacidad de la base:</strong> ${l.map(x=>`<strong>${esc(nombreDocumento(x.doc))}</strong> va por el <strong>${Math.floor(x.parte*100)}%</strong> de lo que entra en un documento`).join(' · ')}.
+    Todavía funciona todo, pero hay que ampliarlo antes de que llegue al 100%: avisale a Pablo. <button class="btn btn-sm" onclick="verCapacidad()">Ver detalle</button></div>`;
+}
+// Mide cuánto ocupa cada documento de las dos plataformas (los lee una vez) y lo muestra.
+async function verCapacidad(){
+  const modal = document.getElementById('modal');
+  modal.innerHTML = `<div class="modal-overlay"><div class="modal"><p style="margin:0"><i class="ti ti-refresh"></i> Midiendo la base…</p></div></div>`;
+  const lista = [['turnosCerrados'], ['draftActual'], ['cobranzas'], ['papelera'], ['turnosCerrados_respaldo'], ['sales', FB_BASE_NOCHERO], ['cierres', FB_BASE_NOCHERO]];
+  let aviso = '';
+  try{ (await mesesArchivados()).forEach(x=>lista.push(['turnosCerrados_'+x])); }
+  catch(e){ aviso = 'No se pudo leer la lista de meses archivados; faltan en la tabla.'; }
+  const filas = [];
+  for(const [doc, base] of lista){
+    const r = await fbLeer(doc, base);
+    const nombre = (base ? 'nochero/' : 'combustible/') + doc;
+    if(!r.ok) filas.push({nombre, error:true});
+    else filas.push({nombre, bytes:(r.existe && typeof r.texto==='string') ? pesoUtf8(r.texto) : 0});
+  }
+  filas.sort((a,b)=>(b.bytes||0)-(a.bytes||0));
+  const total = filas.reduce((s,f)=>s+(f.bytes||0),0);
+  const kb = (n)=> (n/1024).toLocaleString('es-AR',{maximumFractionDigits:n<10240?1:0})+' KB';
+  const color = (p)=> p>=0.85 ? '#A32D2D' : p>=AVISO_CAPACIDAD ? '#BA7517' : '#3B6D11';
+  modal.innerHTML = `<div class="modal-overlay"><div class="modal" style="max-width:560px">
+    <h2><i class="ti ti-gauge"></i> Capacidad de la base</h2>
+    <p style="font-size:13px;color:#4b5563">Cada documento admite hasta <strong>1.024 KB</strong>. Los turnos cerrados se reparten solos en un documento por mes. Si alguno pasa del 70%, aparece un aviso en este panel.</p>
+    <div class="table-wrap"><table><thead><tr><th style="text-align:left">Qué guarda</th><th style="text-align:right">Ocupa</th><th style="text-align:right">Del tope</th><th style="width:110px"></th></tr></thead><tbody>
+    ${filas.map(f=> f.error ? `<tr><td style="text-align:left">${esc(nombreDocumento(f.nombre))}</td><td colspan="3" style="color:#A32D2D">no se pudo leer</td></tr>` : (()=>{ const p = f.bytes/TOPE_DOCUMENTO;
+      return `<tr><td style="text-align:left">${esc(nombreDocumento(f.nombre))}</td><td style="text-align:right">${kb(f.bytes)}</td><td style="text-align:right;font-weight:700;color:${color(p)}">${(p*100).toLocaleString('es-AR',{maximumFractionDigits:1})}%</td>
+        <td><div style="background:#e5e7eb;border-radius:4px;height:8px;overflow:hidden"><div style="height:8px;width:${Math.min(100,Math.max(p*100, f.bytes?1:0)).toFixed(1)}%;background:${color(p)}"></div></div></td></tr>`; })()).join('')}
+    </tbody></table></div>
+    <p style="font-size:12px;color:#6b7280;margin-top:8px">Suman ${kb(total)} en ${filas.filter(f=>!f.error).length} documentos, sin contar las copias diarias de respaldo. El plan gratuito de la base admite 1 GB en total.${aviso?' '+esc(aviso):''}</p>
+    <div class="modal-btns"><button class="btn btn-primary" onclick="document.getElementById('modal').innerHTML=''">Cerrar</button></div>
+  </div></div>`;
 }
 async function _renderAdm(el, vigente){
   if(admSection==='resumen'){
@@ -3089,6 +3231,7 @@ async function _renderAdm(el, vigente){
     const planes = planillasDia(fk);
     let turnosCerradosDia=0, totalVendidoDia=0, litrosVendidosDia=0;
     const turnoCards = planes.map(p=>{
+      if(p.sinActividad) return `<div class="turno-card"><div><span class="badge badge-${p.nombre}">${p.nombre}</span></div><div style="margin-top:4px"><span class="badge" style="color:#6b7280;background:#f3f4f6"><i class="ti ti-moon" style="font-size:9px"></i> sin actividad</span></div><div style="font-size:12px;color:#6b7280;margin:5px 0">guardia policial: esa noche no se trabaja y no lleva planilla</div></div>`;
       if(p.num===null) return `<div class="turno-card" style="opacity:.35"><span class="badge badge-${p.nombre}">${p.nombre}</span><div style="font-size:12px;color:#9ca3af;margin-top:6px">no aplica</div></div>`;
       const c = (cerrados[p.k] && typeof cerrados[p.k]==='object') ? cerrados[p.k] : null;
       const cerrado = !!c;
@@ -3135,7 +3278,7 @@ async function _renderAdm(el, vigente){
         ${!esHoy?`<button class="btn btn-sm btn-primary" onclick="admFk=null;renderAdmContent()"><i class="ti ti-calendar"></i> Hoy</button>`:'<span style="font-size:12px;color:#27500A;font-weight:500">● Hoy</span>'}
       </div>
       <div class="metrics">
-        <div class="metric"><div class="metric-val">${turnosCerradosDia}<span style="font-size:14px;color:#9ca3af">/3</span></div><div class="metric-lbl">Turnos cerrados</div></div>
+        <div class="metric"><div class="metric-val">${turnosCerradosDia}<span style="font-size:14px;color:#9ca3af">/${planes.filter(p=>p.num!==null).length}</span></div><div class="metric-lbl">Turnos cerrados</div></div>
         <div class="metric"><div class="metric-val">$${totalVendidoDia.toLocaleString('es-AR',{maximumFractionDigits:0})}</div><div class="metric-lbl">Total vendido</div></div>
         <div class="metric"><div class="metric-val">${litrosVendidosDia.toLocaleString('es-AR',{maximumFractionDigits:0})} L</div><div class="metric-lbl">Litros vendidos</div></div>
       </div>
@@ -3148,7 +3291,7 @@ async function _renderAdm(el, vigente){
     const lista = turnosValidos(cerrados).sort((a,b)=>b.planilla-a.planilla);
     const borrados = (papelera && Array.isArray(papelera.items)) ? papelera.items.filter(x=>x && x.turno && x.k) : [];
     el.innerHTML = renderReporteRango(cerrados) +
-      `<div class="card"><div class="section-title" style="justify-content:space-between"><span><i class="ti ti-clock"></i> Turnos cerrados <span style="font-weight:400;color:#6b7280">— ${lista.length}</span></span><button class="btn btn-sm" onclick="descargarRespaldo()" title="Baja un archivo con todos los turnos, para guardarlo fuera de la plataforma"><i class="ti ti-download"></i> Descargar respaldo</button></div><div class="table-wrap"><table><thead><tr><th>Planilla</th><th>Fecha</th><th>Turno</th><th>Cerró</th><th>Hora</th><th>Combustibles</th><th>Pagos</th><th>Diferencia</th><th></th></tr></thead><tbody>
+      `<div class="card"><div class="section-title" style="justify-content:space-between"><span><i class="ti ti-clock"></i> Turnos cerrados <span style="font-weight:400;color:#6b7280">— ${lista.length}</span></span><span style="display:flex;gap:6px;flex-wrap:wrap"><button class="btn btn-sm" onclick="verCapacidad()" title="Cuánto ocupa cada documento de la base y cuánto falta para el tope"><i class="ti ti-gauge"></i> Capacidad</button><button class="btn btn-sm" onclick="descargarRespaldo()" title="Baja un archivo con todos los turnos, para guardarlo fuera de la plataforma"><i class="ti ti-download"></i> Descargar respaldo</button></span></div><div class="table-wrap"><table><thead><tr><th>Planilla</th><th>Fecha</th><th>Turno</th><th>Cerró</th><th>Hora</th><th>Combustibles</th><th>Pagos</th><th>Diferencia</th><th></th></tr></thead><tbody>
       ${lista.map(c=>`<tr><td>${pStr(c.planilla)}</td><td>${esc(c.fecha)}</td><td><span class="badge badge-${esc(c.turno)}">${esc(c.turno)}</span></td><td>${esc(c.cerradoPor)}</td><td>${esc(c.hora)}</td><td>$${c.totalCombustibles.toLocaleString('es-AR',{maximumFractionDigits:0})}</td><td>$${c.totalPagos.toLocaleString('es-AR',{maximumFractionDigits:0})}</td><td class="${c.diferencia<0?'diff-bad':'diff-ok'}">${c.diferencia<0?'-':c.diferencia>0?'+':''}$${Math.abs(c.diferencia).toLocaleString('es-AR',{maximumFractionDigits:0})}</td><td style="white-space:nowrap"><button class="btn btn-sm" onclick="imprimirTurno(${c.planilla})" title="Exportar PDF"><i class="ti ti-file-download"></i> PDF</button> <button class="btn btn-sm" style="color:#185FA5;border-color:#185FA5" onclick="editarTurnoCerrado('T${c.planilla}',${c.planilla})" title="Reabrir y editar"><i class="ti ti-pencil"></i> Editar</button> <button class="btn btn-sm" style="color:#A32D2D;border-color:#A32D2D" onclick="borrarTurno('T${c.planilla}',${c.planilla})" title="Borrar turno"><i class="ti ti-trash"></i></button></td></tr>`).join('') || '<tr><td colspan="9" style="text-align:center;color:#9ca3af">Sin turnos cerrados todavía</td></tr>'}
     </tbody></table></div></div>` +
       (borrados.length ? `<div class="card" style="margin-top:1rem"><div class="section-title"><i class="ti ti-trash"></i> Papelera <span style="font-weight:400;color:#6b7280">— últimos turnos borrados (se pueden recuperar)</span></div><div class="table-wrap"><table><thead><tr><th>Planilla</th><th>Fecha</th><th>Turno</th><th>Cerró</th><th>Combustibles</th><th>Borrado</th><th></th></tr></thead><tbody>
@@ -3164,6 +3307,7 @@ async function _renderAdm(el, vigente){
     const numActual = turnoActual().num;
     const planes = planillasDia(fk);
     const filas = planes.map(p=>{
+      if(p.sinActividad) return `<tr><td>—</td><td><span class="badge badge-${p.nombre}">${p.nombre}</span></td><td><span class="badge" style="color:#6b7280;background:#f3f4f6"><i class="ti ti-moon" style="font-size:9px"></i> sin actividad (guardia policial)</span></td><td style="text-align:right"><span style="font-size:12px;color:#9ca3af">no lleva planilla</span></td></tr>`;
       if(p.num===null) return '';
       const c = cerrados[p.k];
       const esFuturo = p.num > numActual;
@@ -3209,13 +3353,15 @@ async function _renderAdm(el, vigente){
     turnosCerrados = cerrados;
     const cobranzasGuardadas = Array.isArray(cobr) ? cobr.filter(p=>p && typeof p==='object') : [];
     const MIN='2026-07-10';
-    if(!ccDesde) ccDesde=MIN;
+    if(!ccDesde) ccDesde = (T.fk >= CC_INICIO_DEUDAS) ? CC_INICIO_DEUDAS : MIN;
     if(!ccHasta) ccHasta=T.fk;
     let todas=[];
     turnosValidos(cerrados).forEach(c=>{
+      const fkTurno = c.fk || fechaAFk(c.fecha);
+      const cuenta = !!fkTurno && fkTurno >= CC_INICIO_DEUDAS;          // ¿este turno suma a las deudas?
       (c.cuentaCorriente||[]).forEach(r=>{
-        const ffk = (r.fecha && /^\d{4}-\d{2}-\d{2}$/.test(r.fecha)) ? r.fecha : (c.fk || fechaAFk(c.fecha));
-        todas.push({fk:ffk, cliente:r.cliente, producto:r.producto, litros:r.litros||0, importe:r.importe||0, planilla:c.planilla});
+        const ffk = (r.fecha && /^\d{4}-\d{2}-\d{2}$/.test(r.fecha)) ? r.fecha : fkTurno;
+        todas.push({fk:ffk, cliente:r.cliente, producto:r.producto, litros:r.litros||0, importe:r.importe||0, planilla:c.planilla, cuenta});
       });
     });
     // El mismo cliente escrito de distintas maneras (otro orden, el número en letras) es UNA cuenta:
@@ -3234,9 +3380,11 @@ async function _renderAdm(el, vigente){
     else if(ccOrden==='importe') filas.sort((a,b)=>b.importe-a.importe);
     else filas.sort((a,b)=> a.fk<b.fk?1:a.fk>b.fk?-1:0);
     const totLit=filas.reduce((s,f)=>s+f.litros,0), totImp=filas.reduce((s,f)=>s+f.importe,0);
+    // La deuda: lo fiado en los turnos desde CC_INICIO_DEUDAS menos lo cobrado desde esa fecha
     const hist={};
-    todas.forEach(f=>{ if(!hist[f.cliente]) hist[f.cliente]={ops:0,litros:0,fiado:0,cobrado:0}; hist[f.cliente].ops++; hist[f.cliente].litros+=f.litros; hist[f.cliente].fiado+=f.importe; });
-    cobranzas.forEach(p=>{ if(!hist[p.cliente]) hist[p.cliente]={ops:0,litros:0,fiado:0,cobrado:0}; hist[p.cliente].cobrado+=(p.importe||0); });
+    todas.forEach(f=>{ if(!f.cuenta) return; if(!hist[f.cliente]) hist[f.cliente]={ops:0,litros:0,fiado:0,cobrado:0}; hist[f.cliente].ops++; hist[f.cliente].litros+=f.litros; hist[f.cliente].fiado+=f.importe; });
+    cobranzas.forEach(p=>{ if(!(p.fk && p.fk >= CC_INICIO_DEUDAS)) return; if(!hist[p.cliente]) hist[p.cliente]={ops:0,litros:0,fiado:0,cobrado:0}; hist[p.cliente].cobrado+=(p.importe||0); });
+    const hayAnteriores = filas.some(f=>!f.cuenta);
     let clientesOrden = Object.entries(hist).sort((a,b)=>(b[1].fiado-b[1].cobrado)-(a[1].fiado-a[1].cobrado));
     if(ccClienteF!=='Todos') clientesOrden = clientesOrden.filter(([c])=>c===ccClienteF);
     const pagosFiltrados = cobranzas.filter(p=> p.fk && diffDiasFk(ccDesde,p.fk)>=0 && diffDiasFk(p.fk,ccHasta)>=0 && (ccClienteF==='Todos'||p.cliente===ccClienteF)).sort((a,b)=> a.fk<b.fk?1:a.fk>b.fk?-1:0);
@@ -3251,7 +3399,7 @@ async function _renderAdm(el, vigente){
       </div>
     </div>
     <div class="card" style="margin-bottom:1rem;border:2px solid #185FA5">
-      <div class="section-title" style="display:flex;justify-content:space-between;flex-wrap:wrap;gap:6px"><span><i class="ti ti-users"></i> Deuda por cliente <span style="font-weight:400;font-size:12px;color:#6b7280">(saldo histórico: fiado − cobrado)</span>${ccProductoF!=='Todos'?` <span style="font-weight:400;font-size:12px;color:#A32D2D">· el saldo es el TOTAL del cliente, no solo ${nombreProducto(ccProductoF)} (los pagos no se dividen por combustible)</span>`:''}</span><span style="font-size:13px;color:#6b7280">En el rango: ${filas.length} operaci${filas.length===1?'ón':'ones'} · <strong>${totLit.toLocaleString('es-AR',{maximumFractionDigits:1})} L</strong> · <strong style="color:#A32D2D">$${totImp.toLocaleString('es-AR',{maximumFractionDigits:0})}</strong></span></div>
+      <div class="section-title" style="display:flex;justify-content:space-between;flex-wrap:wrap;gap:6px"><span><i class="ti ti-users"></i> Deuda por cliente <span style="font-weight:400;font-size:12px;color:#6b7280">(fiado − cobrado, desde el ${fkDisplay(CC_INICIO_DEUDAS)})</span>${ccProductoF!=='Todos'?` <span style="font-weight:400;font-size:12px;color:#A32D2D">· el saldo es el TOTAL del cliente, no solo ${nombreProducto(ccProductoF)} (los pagos no se dividen por combustible)</span>`:''}</span><span style="font-size:13px;color:#6b7280">En el rango: ${filas.length} operaci${filas.length===1?'ón':'ones'} · <strong>${totLit.toLocaleString('es-AR',{maximumFractionDigits:1})} L</strong> · <strong style="color:#A32D2D">$${totImp.toLocaleString('es-AR',{maximumFractionDigits:0})}</strong></span></div>
       <div class="table-wrap"><table><thead><tr><th>Cliente</th><th style="text-align:right">Operaciones</th><th style="text-align:right">Litros</th><th style="text-align:right">Fiado</th><th style="text-align:right">Cobrado</th><th style="text-align:right">SALDO</th></tr></thead><tbody>
       ${clientesOrden.map(([cli,v])=>{
         const saldo = v.fiado - v.cobrado;
@@ -3261,12 +3409,12 @@ async function _renderAdm(el, vigente){
         return `<tr><td><strong>${esc(cli)}</strong></td><td style="text-align:right">${v.ops}</td><td style="text-align:right">${v.litros.toLocaleString('es-AR',{maximumFractionDigits:1})}</td><td style="text-align:right">$${v.fiado.toLocaleString('es-AR',{maximumFractionDigits:0})}</td><td style="text-align:right;color:#27500A">$${v.cobrado.toLocaleString('es-AR',{maximumFractionDigits:0})}</td><td style="text-align:right">${saldoHtml}</td></tr>`;
       }).join('') || '<tr><td colspan="6" style="text-align:center;color:#9ca3af">Sin movimientos</td></tr>'}
       </tbody></table></div>
-      <p style="font-size:11.5px;color:#9ca3af;margin-top:6px">El saldo es acumulado desde el inicio (no depende del filtro de fechas). El resumen del rango de arriba a la derecha sí respeta los filtros.</p>
+      <p style="font-size:11.5px;color:#9ca3af;margin-top:6px">La deuda cuenta todo lo fiado y lo cobrado desde el ${fkDisplay(CC_INICIO_DEUDAS)} (no depende del filtro de fechas). Lo anterior a esa fecha no suma. El resumen del rango de arriba a la derecha sí respeta los filtros.</p>
     </div>
     <div class="card" style="margin-bottom:1rem;background:#F5FAF0;border:1px solid #3B6D11">
       <div class="section-title"><i class="ti ti-cash-banknote"></i> Registrar pago de cliente</div>
       <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:flex-end">
-        <div><label style="font-size:11px;color:#6b7280;display:block">Fecha</label><input type="date" id="cb-fecha" value="${T.fk}" min="2026-07-10" max="${T.fk}" style="width:auto;margin:0;padding:6px 8px;font-size:13px"></div>
+        <div><label style="font-size:11px;color:#6b7280;display:block">Fecha</label><input type="date" id="cb-fecha" value="${T.fk}" min="${CC_INICIO_DEUDAS}" max="${T.fk}" style="width:auto;margin:0;padding:6px 8px;font-size:13px"></div>
         <div><label style="font-size:11px;color:#6b7280;display:block">Cliente</label><select id="cb-cliente" style="width:auto;margin:0;padding:6px 8px;font-size:13px">${clientesTodos.map(c=>`<option>${esc(c)}</option>`).join('')}</select></div>
         <div><label style="font-size:11px;color:#6b7280;display:block">Importe ($)</label><div class="precio-input-wrap" style="max-width:150px"><span class="peso-sign">$</span><input type="text" inputmode="numeric" autocomplete="off" id="cb-importe" placeholder="0" style="text-align:right" oninput="onMilesInput(this)" onblur="if(this.value)this.value=formatMiles(parseInt(this.value.replace(/[^0-9]/g,''),10))" onkeydown="if(event.key==='Enter'){event.preventDefault();registrarCobranza();}"></div></div>
         <div style="flex:1;min-width:140px"><label style="font-size:11px;color:#6b7280;display:block">Nota (opcional)</label><input type="text" autocomplete="off" id="cb-nota" placeholder="ej. transferencia, recibo N°..." style="margin:0;padding:6px 8px;font-size:13px"></div>
@@ -3280,10 +3428,11 @@ async function _renderAdm(el, vigente){
       </tbody></table></div>
     </div>
     <div class="card">
-      <div class="section-title"><i class="ti ti-list-details"></i> Detalle de operaciones</div>
+      <div class="section-title"><i class="ti ti-list-details"></i> Detalle de operaciones${hayAnteriores?` <span style="font-weight:400;font-size:12px;color:#9ca3af">· en gris, las de turnos anteriores al ${fkDisplay(CC_INICIO_DEUDAS)}: no suman a la deuda</span>`:''}</div>
       <div class="table-wrap"><table><thead><tr><th>Fecha</th><th>Planilla</th><th>Cliente</th><th>Combustible</th><th style="text-align:right">Litros</th><th style="text-align:right">Importe</th></tr></thead><tbody>
-      ${filas.map(f=>`<tr><td>${fkDisplay(f.fk)}</td><td>${pStr(f.planilla)}</td><td>${esc(f.cliente)}</td><td><span class="producto-dot" style="background:${PRODUCT_COLORS[f.producto]||'#6b7280'}"></span>${esc(nombreProducto(f.producto))}</td><td style="text-align:right">${f.litros.toLocaleString('es-AR',{maximumFractionDigits:2})}</td><td style="text-align:right;font-weight:600">$${f.importe.toLocaleString('es-AR',{maximumFractionDigits:0})}</td></tr>`).join('') || '<tr><td colspan="6" style="text-align:center;color:#9ca3af">Sin operaciones</td></tr>'}
+      ${filas.slice(0, CC_MAX_FILAS_DETALLE).map(f=>`<tr${f.cuenta?'':' style="color:#9ca3af"'}><td>${fkDisplay(f.fk)}</td><td>${pStr(f.planilla)}</td><td>${esc(f.cliente)}</td><td><span class="producto-dot" style="background:${PRODUCT_COLORS[f.producto]||'#6b7280'}"></span>${esc(nombreProducto(f.producto))}</td><td style="text-align:right">${f.litros.toLocaleString('es-AR',{maximumFractionDigits:2})}</td><td style="text-align:right;font-weight:600">$${f.importe.toLocaleString('es-AR',{maximumFractionDigits:0})}</td></tr>`).join('') || '<tr><td colspan="6" style="text-align:center;color:#9ca3af">Sin operaciones</td></tr>'}
       </tbody></table></div>
+      ${filas.length > CC_MAX_FILAS_DETALLE ? `<p id="cc-detalle-tope" style="font-size:12px;color:#6b7280;margin-top:8px">Se muestran las primeras ${CC_MAX_FILAS_DETALLE.toLocaleString('es-AR')} de ${filas.length.toLocaleString('es-AR')} operaciones, según el orden elegido. Para ver el resto, achicá el rango de fechas o elegí un cliente. Los totales de arriba cuentan todas.</p>` : ''}
     </div>`;
   } else if(admSection==='litros'){
     const cerrados = await cargarTurnosHistorico(ltDesde, ltHasta) || {};
@@ -3717,6 +3866,11 @@ async function registrarCobranza(){
   const importe = raw==='' ? 0 : parseInt(raw,10);
   const nota = (document.getElementById('cb-nota')?.value||'').trim();
   if(!fk || !cliente){ toast('Elegí fecha y cliente','error'); return; }
+  if(!/^\d{4}-\d{2}-\d{2}$/.test(fk)){ toast('La fecha del pago no es válida','error'); return; }
+  if(fk < CC_INICIO_DEUDAS){ toast('Las deudas cuentan desde el '+fkDisplay(CC_INICIO_DEUDAS)+': el pago tiene que ser de esa fecha en adelante','error'); return; }
+  // Un pago con fecha futura restaría de la deuda y no aparecería en la lista (el filtro llega hasta hoy)
+  const hoyPago = ahoraAR().fk, topePago = (T && T.fk > hoyPago) ? T.fk : hoyPago;
+  if(fk > topePago){ toast('La fecha del pago no puede ser posterior a hoy','error'); return; }
   if(importe<=0){ toast('Cargá el importe del pago','error'); return; }
   const pago = {id:'p'+ahoraReal()+Math.random().toString(36).slice(2,6), fk, cliente, importe, nota, por: currentUser?.name||''};
   // Se agrega SOBRE lo que hay guardado en este momento (si no se pudo leer, no se escribe)
