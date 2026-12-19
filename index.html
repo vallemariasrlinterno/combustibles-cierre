@@ -237,7 +237,9 @@ async function fbEscribirUnaVez(docName, texto, base, cond){
 
 // Escribe 'texto' solo si el documento sigue como estaba cuando se lo leyó ('leido' es lo
 // que devolvió fbLeer). Resuelve los casos turbios sin suponer nada.
-async function fbEscribirSiNoCambio(docName, texto, base, leido){
+// Con opciones.sinReintentoCiego, si la escritura no entró no insiste con el mismo contenido:
+// devuelve {noEntro:true} para que quien llama vuelva a decidir QUÉ guardar (ver fbActualizar).
+async function fbEscribirSiNoCambio(docName, texto, base, leido, opciones){
   const sigueIgual = (x) => x.existe===leido.existe && x.version===leido.version && x.texto===leido.texto;
   let ultimo = {ok:false, error:'no se pudo guardar'};
   for(let vuelta=0; vuelta<=FB_ESPERAS.length; vuelta++){
@@ -258,7 +260,10 @@ async function fbEscribirSiNoCambio(docName, texto, base, leido){
     if(ahora.existe && ahora.texto===texto) return {ok:true, version:ahora.version, eco:ahora.texto};   // sí había entrado
     if(!sigueIgual(ahora)) return {ok:false, conflicto:true};                                           // lo cambió otro
     ultimo = r;
-    if(r.incierto) continue;                                                                             // no entró: se reintenta
+    if(r.incierto){                                                                                      // no entró: se reintenta
+      if(opciones && opciones.sinReintentoCiego) return {ok:false, noEntro:true, error:r.error};
+      continue;
+    }
     if(cond && r.status===400 && !/exceeds the maximum|maximum allowed size|is longer than/i.test(String(r.error))){
       // La base rechazó una escritura con condición y el documento no cambió: puede que no
       // acepte la condición. Se prueba sin ella (recién se comprobó que nadie lo tocó).
@@ -285,9 +290,9 @@ function fbCancelar(info){ return Object.assign({__cancelar:true}, info||{}); }
 //   {ok:true, datos, version}
 //   {ok:false, cancelado:true, ...info}
 //   {ok:false, error, etapa:'leer'|'escribir'|'mutar', incierto}
-async function fbActualizar(docName, mutar, base){
+async function fbActualizar(docName, mutar, base, opciones){
   base = base || FB_BASE;
-  let rechazado = null, sinMotivo = 0;
+  let rechazado = null, sinMotivo = 0, noEntro = null;
   for(let vuelta=0; vuelta<6; vuelta++){
     const leido = await fbLeer(docName, base);
     if(!leido.ok) return {ok:false, error:leido.error, etapa:'leer'};
@@ -309,7 +314,7 @@ async function fbActualizar(docName, mutar, base){
     if(nuevo===undefined || nuevo===null) return {ok:false, error:'error interno: no había nada para guardar', etapa:'mutar'};
     const texto = JSON.stringify(nuevo);
     if(leido.existe && leido.texto===texto) return {ok:true, datos:nuevo, version:leido.version, sinCambios:true};
-    const r = await fbEscribirSiNoCambio(docName, texto, base, leido);
+    const r = await fbEscribirSiNoCambio(docName, texto, base, leido, opciones);
     if(r.ok){
       // La base devuelve lo que quedó guardado: tiene que ser EXACTAMENTE lo que se envió.
       // (Si no lo devolviera, se relee para comprobarlo.)
@@ -318,9 +323,13 @@ async function fbActualizar(docName, mutar, base){
       if(guardado!==texto) return {ok:false, error:'no se pudo confirmar que la base guardó lo enviado', etapa:'verificar', incierto:true};
       return {ok:true, datos:nuevo, version:r.version, texto};
     }
-    if(r.conflicto){ rechazado = leido; await dormir(30 + Math.floor(Math.random()*120)); continue; }
+    if(r.conflicto){ rechazado = leido; noEntro = null; await dormir(30 + Math.floor(Math.random()*120)); continue; }
+    // (solo con opciones.sinReintentoCiego) La escritura no entró: en vez de insistir con lo mismo,
+    // se vuelve a leer y a llamar a 'mutar', que decide de nuevo qué corresponde guardar ahora.
+    if(r.noEntro){ noEntro = r.error || 'no se pudo guardar'; await dormir(FB_ESPERAS[Math.min(vuelta, FB_ESPERAS.length-1)]); continue; }
     return {ok:false, error:r.error||'no se pudo guardar', etapa:'escribir', incierto:!!r.incierto, status:r.status};
   }
+  if(noEntro) return {ok:false, error:noEntro, etapa:'escribir', incierto:true};
   return {ok:false, error:'hay otra pantalla guardando al mismo tiempo; probá de nuevo en unos segundos', etapa:'escribir', conflicto:true};
 }
 
@@ -459,7 +468,7 @@ const TURNOS=['mañana','tarde','noche'];
 
 // Versión de la plataforma. Se sube en CADA publicación: así una pantalla que quedó abierta
 // se entera de que hay una versión nueva y se actualiza sola (ver buscarActualizacion).
-const APP_VERSION = '2026.12.18.5';
+const APP_VERSION = '2026.12.19.1';
 // Identifica a ESTA pantalla (esta pestaña, desde que se abrió) entre todas las que estén usando la plataforma
 const SESION = Math.random().toString(36).slice(2) + Date.now().toString(36);
 
@@ -879,19 +888,35 @@ async function archivarTurnosViejos(opciones){
   });
   if(!ri.ok) return {movidos:0, meses:[], error:'no se pudo actualizar el índice de meses: '+ri.error};
 
-  // (2) cada archivo mensual: sumar los turnos (sin perder los que ya tenía) y confirmar
+  // (2) cada archivo mensual: sumar los turnos (sin perder los que ya tenía) y confirmar.
+  //     Justo antes de escribir se vuelve a mirar el principal y solo se copia lo que SIGUE ahí,
+  //     idéntico. Si esta pantalla quedó demorada (cortes, reintentos) y mientras tanto otra
+  //     archivó, borró o reabrió alguno de esos turnos, ese ya no se copia: una copia tardía
+  //     haría "reaparecer" cerrado un turno que alguien borró o reabrió. Por lo mismo, si la
+  //     copia no entra (corte), no se reintenta con la misma lista: se vuelve a mirar primero.
   const archivados = {};   // k -> el turno, exactamente como quedó archivado
   const mesesOk = [];
+  let algunoFallo = false;
   for(const doc of docs){
-    const ra = await fbActualizar(doc, (ya)=> Object.assign({}, (ya && typeof ya==='object' && !Array.isArray(ya)) ? ya : {}, elegidos[doc]));
+    let vigentes = {};
+    const ra = await fbActualizar(doc, async (ya)=>{
+      const rv2 = await fbLeer('turnosCerrados');
+      if(!rv2.ok) return fbCancelar({sinPrincipal:true});
+      const ahora = (rv2.datos && typeof rv2.datos==='object' && !Array.isArray(rv2.datos)) ? rv2.datos : {};
+      vigentes = {};
+      Object.keys(elegidos[doc]).forEach(k=>{ if(ahora[k] && JSON.stringify(ahora[k])===JSON.stringify(elegidos[doc][k])) vigentes[k] = elegidos[doc][k]; });
+      if(!Object.keys(vigentes).length) return fbCancelar({nadaVigente:true});
+      return Object.assign({}, (ya && typeof ya==='object' && !Array.isArray(ya)) ? ya : {}, vigentes);
+    }, null, {sinReintentoCiego:true});   // si la copia no entra, se vuelve a mirar el principal antes de insistir
     delete _cacheArchivo[doc];
-    if(!ra.ok){ console.warn('No se pudo archivar', doc, ra.error); continue; }
-    const faltan = Object.keys(elegidos[doc]).filter(k => !ra.datos || !ra.datos[k]);
-    if(faltan.length){ console.warn('El archivo', doc, 'no quedó completo; no saco nada'); continue; }
-    Object.keys(elegidos[doc]).forEach(k => { archivados[k] = JSON.stringify(elegidos[doc][k]); });
+    if(ra.cancelado && ra.nadaVigente) continue;      // ninguno de esos turnos sigue en el principal: no hay nada que copiar
+    if(!ra.ok){ algunoFallo = true; console.warn('No se pudo archivar', doc, ra.error || (ra.sinPrincipal ? 'no se pudo releer el documento principal' : '')); continue; }
+    const faltan = Object.keys(vigentes).filter(k => !ra.datos || !ra.datos[k]);
+    if(faltan.length){ algunoFallo = true; console.warn('El archivo', doc, 'no quedó completo; no saco nada'); continue; }
+    Object.keys(vigentes).forEach(k => { archivados[k] = JSON.stringify(vigentes[k]); });
     mesesOk.push(doc);
   }
-  if(!mesesOk.length) return {movidos:0, meses:[], error:'no se pudo archivar ningún mes'};
+  if(!mesesOk.length) return algunoFallo ? {movidos:0, meses:[], error:'no se pudo archivar ningún mes'} : {movidos:0, meses:[]};
 
   // (3) sacarlos del principal. Si entre tanto alguien reabrió y volvió a cerrar uno de esos
   //     turnos, ya no es idéntico a lo archivado: ese se queda (se archivará la próxima vez).
@@ -951,9 +976,17 @@ async function buscarTurnoCerrado(k){
   }
   return null;
 }
-// Lo saca de donde esté. Escribe SOLO en el documento donde estaba, nunca vuelca el
+// Lo saca de donde esté. Escribe SOLO en los documentos donde estaba, nunca vuelca el
 // histórico entero en el principal (eso desarmaría el archivo). Si se pasa 'esperado',
 // solo lo saca si sigue siendo exactamente ese (nadie lo cambió en el medio).
+//
+// Un turno puede estar en DOS lados a la vez: en el principal y, idéntico, en el archivo de su
+// mes. Pasa cuando un archivado quedó por la mitad (se copió al archivo y un corte impidió
+// sacarlo del principal). Ahí hay que sacarlo de los dos: si quedara la copia del archivo, el
+// turno borrado o reabierto "reaparecería" cerrado. Por eso se mira ANTES si existe esa copia,
+// y otra vez DESPUÉS de sacarlo del principal (por si otra pantalla la copió en ese instante).
+// Cualquier corte deja el turno todavía cerrado en algún lado y la operación informada como
+// fallida: se reintenta y listo. Nunca queda informado como quitado algo que sigue estando.
 async function quitarTurnoCerrado(k, esperado){
   const esperadoTxt = esperado ? JSON.stringify(esperado) : null;
   let quitado = null;
@@ -963,14 +996,53 @@ async function quitarTurnoCerrado(k, esperado){
     if(esperadoTxt && JSON.stringify(v[k])!==esperadoTxt) return fbCancelar({cambio:true});
     quitado = v[k]; delete v[k]; return v;
   };
-  let r = await fbActualizar('turnosCerrados', mutar);
-  if(r.ok) return {ok:true, donde:'turnosCerrados', turno:quitado};
-  if(!r.cancelado) return {ok:false, error:r.error};
-  if(r.cambio) return {ok:false, error:'el turno cambió mientras tanto; volvé a intentarlo'};
   let meses;
   try{ meses = await mesesArchivados(); }catch(e){ return {ok:false, error:msgError(e)}; }
-  for(const m of meses){
-    const doc = 'turnosCerrados_'+m;
+  // ¿Hay copia en el archivo de su mes? (solo se puede saber el mes si se conoce el turno)
+  const mes = (esperado && /^\d{4}-\d{2}/.test(String(esperado.fk||''))) ? String(esperado.fk).slice(0,7).replace('-','_') : null;
+  const docMes = (mes && meses.includes(mes)) ? 'turnosCerrados_'+mes : null;
+  let copiaIgual = false, otraVersion = false;
+  if(docMes){
+    let a;
+    try{ a = await cargarArchivoMes(docMes); }catch(e){ return {ok:false, error:msgError(e)}; }
+    if(a && a[k]){ if(JSON.stringify(a[k])===esperadoTxt) copiaIgual = true; else otraVersion = true; }
+  }
+  // (1) el principal
+  let r = await fbActualizar('turnosCerrados', mutar);
+  if(!r.ok && !r.cancelado) return {ok:false, error:r.error};
+  if(!r.ok && r.cambio) return {ok:false, error:'el turno cambió mientras tanto; volvé a intentarlo'};
+  if(r.ok){
+    const turno = quitado;
+    // (2) Ya salió del principal. Si no se había visto copia en el archivo, se vuelve a mirar AHORA:
+    //     otra pantalla pudo estar archivando justo en este instante y haberla copiado recién.
+    //     (Es una red de seguridad más: si no se puede volver a mirar, la operación sigue.)
+    let docCopia = copiaIgual ? docMes : null;
+    if(!docCopia && mes){
+      try{
+        const mesesAhora = docMes ? meses : await mesesArchivados();
+        if(mesesAhora.includes(mes)){
+          const a2 = await cargarArchivoMes('turnosCerrados_'+mes);
+          if(a2 && a2[k] && JSON.stringify(a2[k])===esperadoTxt) docCopia = 'turnosCerrados_'+mes;
+        }
+      }catch(e){ console.warn('quitarTurnoCerrado: no se pudo volver a mirar el archivo', e); }
+    }
+    if(docCopia){
+      // estaba (o quedó) en los dos lados: sale también la copia del archivo
+      const rc = await fbActualizar(docCopia, (a)=>{
+        a = (a && typeof a==='object' && !Array.isArray(a)) ? a : {};
+        if(!a[k]) return fbCancelar({});
+        if(JSON.stringify(a[k])!==esperadoTxt) return fbCancelar({distinta:true});   // la cambiaron en este instante: no se toca
+        delete a[k]; return a;
+      });
+      delete _cacheArchivo[docCopia];
+      if(!rc.ok && !rc.cancelado) return {ok:false, error:'salió del documento principal pero no se pudo quitar su copia del archivo de '+mes.replace('_','/')+' ('+rc.error+'); volvé a intentarlo'};
+      if(rc.cancelado && rc.distinta) otraVersion = true;
+    }
+    return {ok:true, donde:'turnosCerrados', turno, otraVersion};
+  }
+  // (3) no estaba en el principal: está (si está) en un archivo mensual. Primero el de su mes.
+  const orden = docMes ? [docMes].concat(meses.filter(m=>m!==mes).map(m=>'turnosCerrados_'+m)) : meses.map(m=>'turnosCerrados_'+m);
+  for(const doc of orden){
     r = await fbActualizar(doc, mutar);
     delete _cacheArchivo[doc];
     if(r.ok) return {ok:true, donde:doc, turno:quitado};
@@ -1039,7 +1111,9 @@ async function respaldoDiario(previos){
 }
 
 function showScreen(id){document.querySelectorAll('.screen').forEach(s=>s.classList.remove('active'));document.getElementById('screen-'+id).classList.add('active');}
-function toast(msg,type){const t=document.getElementById('toast');t.textContent=msg;t.className='show '+(type||'');setTimeout(()=>t.className='',2600);}
+// Un cartel nuevo ya no se apaga antes de tiempo por el reloj del anterior; los de error duran más para poder leerlos
+let _toastReloj=null;
+function toast(msg,type){const t=document.getElementById('toast');t.textContent=msg;t.className='show '+(type||'');clearTimeout(_toastReloj);_toastReloj=setTimeout(()=>{t.className='';},type==='error'?5000:2600);}
 
 document.addEventListener('DOMContentLoaded', async ()=>{
   const sel=document.getElementById('sel-user');
@@ -1719,42 +1793,80 @@ function syncCuentaCorriente(){ pagos.cuentaCorriente = sumCuentaCorriente(); }
 // ═══ Clientes: la app los aprende del historial y sugiere por semejanza ═══
 // Normaliza para comparar: mayúsculas, sin tildes, sin puntuación.
 function normalizarCliente(s){
-  return (s||'').toUpperCase().normalize('NFD').replace(/[\u0300-\u036f]/g,'')
+  return String(s===null||s===undefined?'':s).toUpperCase().normalize('NFD').replace(/[\u0300-\u036f]/g,'')
     .replace(/\./g,'')                    // S.A. -> SA, S.R.L. -> SRL (antes de tocar el resto)
     .replace(/[^A-Z0-9 ]/g,' ').replace(/\s+/g,' ').trim();
 }
-// Clave de comparación: además saca las formas societarias, que se escriben de mil maneras
-// (SA / S.A. / SRL...). Así "DON LUIS" y "DON LUIS S.A." se reconocen como el mismo.
-function claveCliente(s){
-  return normalizarCliente(s)
-    .replace(/\b(SA|SRL|SAS|SH|SCA|SACIF|CIA|HNOS|HNAS)\b/g,'')
-    .replace(/\s+/g,' ').trim();
+// Cómo queda escrito un nombre al guardarlo: mayúsculas y sin espacios de más
+function limpiarNombre(s){ return String(s===null||s===undefined?'':s).trim().toUpperCase().replace(/\s+/g,' '); }
+// Los números se escriben de las dos maneras ("3 ROBLES" / "TRES ROBLES"): para comparar van en cifras
+const NUMEROS_EN_LETRAS = {UNO:'1',DOS:'2',TRES:'3',CUATRO:'4',CINCO:'5',SEIS:'6',SIETE:'7',OCHO:'8',NUEVE:'9',DIEZ:'10',ONCE:'11',DOCE:'12',TRECE:'13',CATORCE:'14',QUINCE:'15',VEINTE:'20',TREINTA:'30',CIEN:'100',MIL:'1000'};
+const FORMAS_SOCIETARIAS = new Set(['SA','SRL','SAS','SH','SCA','SACIF','CIA','HNOS','HNAS']);
+// IDENTIDAD de un cliente: es el mismo aunque cambien las mayúsculas, las tildes, los puntos,
+// el orden de las palabras (VITO BREHM / BREHM VITO) o un número escrito en letras o en cifras
+// (3 ROBLES / TRES ROBLES). Dos nombres con la misma identidad SON el mismo cliente: al
+// guardar una carga se usa siempre la forma que ya se venía usando, sin preguntar.
+function identidadCliente(s){
+  return normalizarCliente(s).split(' ').filter(Boolean)
+    .map(t=> NUMEROS_EN_LETRAS[t] || (/^\d+$/.test(t) ? String(parseInt(t,10)) : t))
+    .sort().join(' ');
 }
-// Lista aprendida: recorre todos los turnos cerrados + lo cargado en este turno.
-// El nombre que se muestra es la forma MÁS USADA de cada cliente.
-function clientesConocidos(){
-  const grupos = new Map(); // clave -> {formas:Map(nombre->usos), usos}
-  const sumar = (nombre)=>{
-    if(!nombre) return;
-    const k = claveCliente(nombre);
-    if(!k) return;
-    if(!grupos.has(k)) grupos.set(k, {formas:new Map(), usos:0});
-    const g = grupos.get(k);
-    const forma = normalizarCliente(nombre);
-    g.formas.set(forma, (g.formas.get(forma)||0)+1);
-    g.usos++;
-  };
-  Object.values(turnosCerrados||{}).forEach(c=>{
-    if(c && Array.isArray(c.cuentaCorriente)) c.cuentaCorriente.forEach(r=>{ if(r) sumar(r.cliente); });
+// Clave de comparación, más floja: además saca las formas societarias, que se escriben de mil
+// maneras (SA / S.A. / SRL...). Si dos nombres distintos comparten esta clave ("DON LUIS" y
+// "DON LUIS SA") PUEDEN ser el mismo cliente o no: ahí se pregunta, no se decide solo.
+function claveCliente(s){
+  return identidadCliente(s).split(' ').filter(t=>t && !FORMAS_SOCIETARIAS.has(t)).join(' ');
+}
+// Lo mismo pero con las palabras en el orden en que se escribieron: sirve para medir errores de tipeo
+function claveEscrita(s){
+  return normalizarCliente(s).split(' ').filter(Boolean)
+    .map(t=> NUMEROS_EN_LETRAS[t] || (/^\d+$/.test(t) ? String(parseInt(t,10)) : t))
+    .filter(t=>!FORMAS_SOCIETARIAS.has(t)).join(' ');
+}
+// De una lista de nombres: para cada identidad, la forma MÁS USADA (si empatan, la primera
+// que apareció). Devuelve Map(identidad -> {nombre, usos}).
+function nombresOficialesDe(nombres){
+  const formas = new Map();
+  (nombres||[]).forEach(n=>{
+    const id = identidadCliente(n);
+    if(!id) return;
+    if(!formas.has(id)) formas.set(id, new Map());
+    const m = formas.get(id), f = limpiarNombre(n);
+    m.set(f, (m.get(f)||0)+1);
   });
-  (cuentaCorriente||[]).forEach(r=>{ if(r) sumar(r.cliente); });
+  const oficial = new Map();
+  formas.forEach((m,id)=>{
+    let mejor='', max=-1, usos=0;
+    m.forEach((n,f)=>{ usos+=n; if(n>max){ max=n; mejor=f; } });
+    oficial.set(id, {nombre:mejor, usos});
+  });
+  return oficial;
+}
+// Todos los nombres de cuenta corriente que la planilla conoce: turnos cerrados + este turno
+function nombresDeCuentaCorriente(){
+  const lista=[];
+  Object.values(turnosCerrados||{}).forEach(c=>{
+    if(c && Array.isArray(c.cuentaCorriente)) c.cuentaCorriente.forEach(r=>{ if(r && r.cliente) lista.push(r.cliente); });
+  });
+  (cuentaCorriente||[]).forEach(r=>{ if(r && r.cliente) lista.push(r.cliente); });
+  return lista;
+}
+// Lista aprendida: un renglón por cliente, con el nombre que se usa siempre y cuántas cargas tiene.
+function clientesConocidos(){
   const salida=[];
-  grupos.forEach((g,k)=>{
-    let mejor='', max=-1;
-    g.formas.forEach((n,forma)=>{ if(n>max){max=n;mejor=forma;} });
-    salida.push({clave:k, nombre:mejor, usos:g.usos});
+  nombresOficialesDe(nombresDeCuentaCorriente()).forEach((v,id)=>{
+    salida.push({id, clave:claveCliente(v.nombre), nombre:v.nombre, usos:v.usos});
   });
   return salida.sort((a,b)=>b.usos-a.usos);
+}
+// Cómo tiene que quedar guardado un nombre: si ese cliente ya existe escrito de otra manera
+// (otro orden, el número en letras, tildes, puntos), se guarda con el nombre de siempre.
+function resolverCliente(texto){
+  const escrito = limpiarNombre(texto);
+  const id = identidadCliente(escrito);
+  if(!id) return escrito;
+  const v = nombresOficialesDe(nombresDeCuentaCorriente()).get(id);
+  return (v && v.nombre) || escrito;
 }
 // Distancia de edición (Levenshtein) para detectar errores de tipeo
 function distanciaTexto(a,b){
@@ -1782,16 +1894,19 @@ function parecidoCliente(a, b){
   const setA=new Set(ta), setB=new Set(tb);
   const contenido = ta.every(t=>setB.has(t)) || tb.every(t=>setA.has(t));
   if(contenido) return 0.95;
-  const d=distanciaTexto(ka,kb), m=Math.max(ka.length,kb.length);
+  const ea=claveEscrita(a), eb=claveEscrita(b);
+  const d=distanciaTexto(ea,eb), m=Math.max(ea.length,eb.length);
   return m? 1 - d/m : 0;
 }
 // Devuelve el cliente conocido más parecido (sin ser idéntico), o null
 function sugerirCliente(texto){
   const t=(texto||'').trim();
   if(t.length<3) return null;
-  const k=claveCliente(t);
+  const id=identidadCliente(t);
   const lista=clientesConocidos();
-  if(lista.some(c=>c.clave===k)) return null; // ya coincide con uno conocido: nada que avisar
+  // Ese cliente ya existe (aunque esté escrito en otro orden o con el número en letras):
+  // no hay nada que preguntar, al guardar se usa el nombre de siempre.
+  if(lista.some(c=>c.id===id)) return null;
   let mejor=null, score=0;
   lista.forEach(c=>{
     const s=parecidoCliente(t, c.nombre);
@@ -1806,7 +1921,15 @@ function revisarClienteCC(){
   if(!el||!box) return;
   const txt=el.value.trim();
   const sug = (normalizarCliente(txt)===ccAvisoIgnorado) ? null : sugerirCliente(txt);
-  if(!sug){ box.innerHTML=''; box.style.display='none'; return; }
+  if(!sug){
+    // Mismo cliente escrito de otra manera: no se pregunta, pero se avisa cómo va a quedar
+    const oficial = txt.length>=3 ? resolverCliente(txt) : '';
+    if(oficial && oficial!==limpiarNombre(txt)){
+      box.style.display='block';
+      box.innerHTML = `<div style="background:#EAF3DE;border:1px solid #A7C98A;border-radius:8px;padding:7px 10px;margin-top:6px;font-size:12.5px;color:#27500A"><i class="ti ti-check"></i> Es <strong>${esc(oficial)}</strong>: se guarda con ese nombre, que es el que ya tiene en la cuenta.</div>`;
+    } else { box.innerHTML=''; box.style.display='none'; }
+    return;
+  }
   box.style.display='block';
   box.innerHTML = `<div style="background:#FFF7E6;border:1px solid #E9C46A;border-radius:8px;padding:8px 10px;margin-top:6px;display:flex;align-items:center;gap:10px;flex-wrap:wrap">
     <span style="font-size:12.5px;color:#92400E">¿Es el mismo que <strong>${esc(sug.nombre)}</strong>? <span style="color:#a16207">(${sug.usos} carga${sug.usos!==1?'s':''} previa${sug.usos!==1?'s':''})</span></span>
@@ -1970,8 +2093,17 @@ function precioNochero(nombre){
 
 function agregarCuentaCorriente(){
   const fecha = document.getElementById('cc-fecha')?.value || T.fk;
-  const cliente = (document.getElementById('cc-cliente')?.value||'').trim().toUpperCase();
-  if(!fecha || !cliente){ toast('Completá la fecha y el cliente','error'); return; }
+  const escrito = limpiarNombre(document.getElementById('cc-cliente')?.value);
+  if(!fecha || !escrito){ toast('Completá la fecha y el cliente','error'); return; }
+  // Si el nombre se parece al de un cliente que ya existe, primero hay que decir si es el mismo.
+  // (Antes el aviso se podía pasar por alto y la deuda quedaba repartida en dos cuentas.)
+  if(normalizarCliente(escrito)!==ccAvisoIgnorado && sugerirCliente(escrito)){
+    revisarClienteCC();
+    toast('Antes de agregar, indicá si es el mismo cliente (recuadro amarillo, debajo del nombre)','error');
+    return;
+  }
+  // El mismo cliente escrito de otra manera (otro orden, número en letras) va con su nombre de siempre
+  const cliente = resolverCliente(escrito);
   if(!ccTipo){ toast('Elegí si es combustible o producto del nochero','error'); return; }
 
   let producto, litros, importe;
@@ -2015,6 +2147,7 @@ function agregarCuentaCorriente(){
     toast('Revisá los valores cargados','error'); return;
   }
   cuentaCorriente.push({id:'cc'+Date.now(), fecha, litros, cliente, producto, importe});
+  unificarClientesDelTurno();   // si en este turno había cargas del mismo cliente con otro nombre, quedan iguales
   syncCuentaCorriente();
   guardarDraft();
   // Se conserva el cliente para poder cargarle otro ítem; se limpia el resto
@@ -2022,7 +2155,7 @@ function agregarCuentaCorriente(){
   ccTipo = null;
   ccManualAbierto = false;
   renderOperador();
-  toast(`✓ ${nombreProducto(producto)} agregado a la cuenta de ${cliente}`,'success');
+  toast(`✓ ${nombreProducto(producto)} agregado a la cuenta de ${cliente}`+(cliente!==escrito?` (es el mismo cliente que "${escrito}")`:''),'success');
 }
 
 function eliminarCuentaCorriente(id){
@@ -2780,6 +2913,21 @@ async function confirmarCierre(){
     </div>`;
 }
 
+// Deja las cargas de cuenta corriente con el nombre "de siempre" de cada cliente. Sin parámetro
+// trabaja sobre las cargas de este turno; con una lista, sobre esa lista (una copia, por ejemplo).
+// Solo cambia cómo está escrito el nombre; no toca litros ni importes. Devuelve cuántas cambió.
+function unificarClientesDelTurno(lista){
+  try{
+    const oficiales = nombresOficialesDe(nombresDeCuentaCorriente());
+    let cambios = 0;
+    (Array.isArray(lista) ? lista : (cuentaCorriente||[])).forEach(r=>{
+      if(!r || !r.cliente) return;
+      const v = oficiales.get(identidadCliente(r.cliente));
+      if(v && v.nombre && v.nombre!==r.cliente){ r.cliente = v.nombre; cambios++; }
+    });
+    return cambios;
+  }catch(e){ console.warn('unificarClientesDelTurno:', e); return 0; }
+}
 async function cerrarTurno(){
   if(_cerrando) return;
   const key = `T${T.num}`;
@@ -2790,12 +2938,17 @@ async function cerrarTurno(){
   try{
     document.getElementById('modal').innerHTML = `<div class="modal-overlay"><div class="modal" style="max-width:340px"><p style="margin:0;font-size:14px;color:#374151"><i class="ti ti-refresh"></i> Guardando el cierre…<br><span style="font-size:12px;color:#6b7280">No cierres esta ventana.</span></p></div></div>`;
     const Tn = T;
+    // Una carga hecha antes con el mismo cliente escrito de otra manera queda, en el turno cerrado,
+    // con su nombre de siempre. Se arma sobre una COPIA: si el cierre no llega a guardarse, ni la
+    // pantalla ni el borrador cambian (siguen siendo iguales entre sí).
+    const ccCierre = copia(cuentaCorriente);
+    unificarClientesDelTurno(ccCierre);
     const {porProducto, porTanque, totalCombustibles, totalPagos, diferencia} = calcularTotales();
     // Identifica ESTE cierre: si la respuesta se pierde y hay que reintentar, se reconoce como propio
     const id = SESION + '-' + Tn.num;
     const turno = {
       planilla:Tn.num, fecha:Tn.fecha, fk:Tn.fk, turno:Tn.nombre, cerradoPor:currentUser.name, hora:ahoraAR().hhmm,
-      mediciones:copia(mediciones), precios:soloProductos(precios), pagos:copia(pagos), cuentaCorriente:copia(cuentaCorriente),
+      mediciones:copia(mediciones), precios:soloProductos(precios), pagos:copia(pagos), cuentaCorriente:ccCierre,
       porProducto, porTanque, totalCombustibles, totalPagos, diferencia, kerosene:!!kerosenoActivo, idCierre:id
     };
     let previos = null, ajeno = null, r = null;
@@ -2855,6 +3008,8 @@ async function cerrarTurno(){
     delete _colaBorr[key];
     borrarEspejo(key);
     turnosCerrados = r.datos;
+    // La pantalla muestra los nombres tal como quedaron guardados (solo si sigue siendo esta planilla la que está abierta)
+    if(_estadoDe===key) cuentaCorriente = copia(ccCierre);
     // El turno siguiente arranca con estos precios aunque nadie toque "Guardar precios".
     // Solo si es la planilla vigente: cerrar una planilla vieja no cambia los precios de hoy.
     if(esPlanillaVigente()) await fbGuardar('precios', soloProductos(precios));
@@ -3052,7 +3207,7 @@ async function _renderAdm(el, vigente){
     const cobr = await leerOError('cobranzas');
     if(!vigente()) return;
     turnosCerrados = cerrados;
-    const cobranzas = Array.isArray(cobr) ? cobr.filter(p=>p && typeof p==='object') : [];
+    const cobranzasGuardadas = Array.isArray(cobr) ? cobr.filter(p=>p && typeof p==='object') : [];
     const MIN='2026-07-10';
     if(!ccDesde) ccDesde=MIN;
     if(!ccHasta) ccHasta=T.fk;
@@ -3063,7 +3218,15 @@ async function _renderAdm(el, vigente){
         todas.push({fk:ffk, cliente:r.cliente, producto:r.producto, litros:r.litros||0, importe:r.importe||0, planilla:c.planilla});
       });
     });
+    // El mismo cliente escrito de distintas maneras (otro orden, el número en letras) es UNA cuenta:
+    // se muestra con la forma más usada. Vale también para lo cargado antes de este arreglo y
+    // para los pagos. No cambia lo guardado, solo cómo se agrupa.
+    const oficialesCC = nombresOficialesDe(todas.map(f=>f.cliente));
+    const nombreCC = (n)=>{ const v = oficialesCC.get(identidadCliente(n)); return (v && v.nombre) || limpiarNombre(n) || n; };
+    todas.forEach(f=>{ f.cliente = nombreCC(f.cliente); });
+    const cobranzas = cobranzasGuardadas.map(p=>Object.assign({}, p, {cliente:nombreCC(p.cliente)}));
     const clientesTodos = [...new Set(todas.map(f=>f.cliente))].sort();
+    if(ccClienteF!=='Todos' && !clientesTodos.includes(ccClienteF) && !cobranzas.some(p=>p.cliente===ccClienteF)) ccClienteF = clientesTodos.includes(nombreCC(ccClienteF)) ? nombreCC(ccClienteF) : 'Todos';
     let filas = todas.filter(f=> f.fk && diffDiasFk(ccDesde,f.fk)>=0 && diffDiasFk(f.fk,ccHasta)>=0 );
     if(ccClienteF!=='Todos') filas=filas.filter(f=>f.cliente===ccClienteF);
     if(ccProductoF!=='Todos') filas=filas.filter(f=>f.producto===ccProductoF);
@@ -3639,7 +3802,8 @@ async function confirmarReabrir(k, sinRepintar){
   _huellaBorr[k] = borradorTxt;
   if(turnosCerrados && turnosCerrados[k]){ turnosCerrados = Object.assign({}, turnosCerrados); delete turnosCerrados[k]; }
   document.getElementById('modal').innerHTML='';
-  toast('✓ Turno reabierto — sus datos siguen cargados','success');
+  if(quitado.otraVersion) toast('Se reabrió, pero en el archivo de ese mes hay OTRA versión de esa planilla que sigue figurando cerrada. Borrala desde Turnos cerrados para poder editar.','error');
+  else toast('✓ Turno reabierto — sus datos siguen cargados','success');
   if(!sinRepintar) renderAdmContent();
   return true;
 }
@@ -3713,7 +3877,9 @@ async function confirmarBorrar(k){
   });
   if(turnosCerrados && turnosCerrados[k]){ turnosCerrados = Object.assign({}, turnosCerrados); delete turnosCerrados[k]; }
   document.getElementById('modal').innerHTML='';
-  toast('Turno eliminado (quedó en la papelera)','error');
+  toast(quitado.otraVersion
+    ? 'Turno eliminado (quedó en la papelera). Ojo: en el archivo de ese mes había OTRA versión de esa planilla, que ahora quedó a la vista. Revisala.'
+    : 'Turno eliminado (quedó en la papelera)','error');
   renderAdmContent();
   return true;
 }
