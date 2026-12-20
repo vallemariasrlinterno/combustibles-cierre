@@ -425,7 +425,10 @@ async function fbGuardar(docName, data, base){
       <div class="precio-row" id="precios-wrap"></div>
       <div id="precio-kerosene-wrap" style="margin-top:14px;padding-top:12px;border-top:1px solid #f3f4f6"></div>
       <div id="avisos-precios-wrap"></div>
-      <div style="text-align:right"><button class="btn btn-sm btn-primary" id="btn-guardar-precios" onclick="guardarPrecios()"><i class="ti ti-device-floppy"></i> Guardar precios</button></div>
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-top:14px">
+        <button class="btn btn-sm" id="btn-corte-precio" onclick="iniciarCortePrecio()" title="Igual que en el papel: se cierra esta planilla con las lecturas de este momento y arranca la siguiente con los precios nuevos"><i class="ti ti-cut"></i> Cambió el precio a mitad de turno</button>
+        <span style="margin-left:auto"><button class="btn btn-sm btn-primary" id="btn-guardar-precios" onclick="guardarPrecios()"><i class="ti ti-device-floppy"></i> Guardar precios</button></span>
+      </div>
     </div>
 
     <div class="card">
@@ -491,7 +494,7 @@ const TURNOS=['mañana','tarde','noche'];
 
 // Versión de la plataforma. Se sube en CADA publicación: así una pantalla que quedó abierta
 // se entera de que hay una versión nueva y se actualiza sola (ver buscarActualizacion).
-const APP_VERSION = '2026.12.19.2';
+const APP_VERSION = '2026.12.20.1';
 // Identifica a ESTA pantalla (esta pestaña, desde que se abrió) entre todas las que estén usando la plataforma
 const SESION = Math.random().toString(36).slice(2) + Date.now().toString(36);
 
@@ -682,7 +685,9 @@ function diffDiasFk(fk1, fk2){
   const d1=new Date(fk1+'T12:00:00'), d2=new Date(fk2+'T12:00:00');
   return Math.round((d2-d1)/86400000);
 }
-function planillaNum(diffDays, ti){
+// El número que le toca a un turno por el calendario: tres por día, menos las noches sin actividad.
+// (Sin contar los cortes por cambio de precio: eso lo suma planillasDeTurno.)
+function planillaBase(diffDays, ti){
   if(diffDays<0) return null; // antes del arranque no hay planilla
   if(diffDays===0){ if(ti<START_TI) return null; return P0+(ti-START_TI); }
   const fk=fkMasDias(FK_INICIO, diffDays);
@@ -690,6 +695,21 @@ function planillaNum(diffDays, ti){
   const turnosDia0=3-START_TI;
   // Las noches sin actividad anteriores no gastaron número: el papel sigue de corrido
   return P0+turnosDia0+(diffDays-1)*3+ti - nochesSinActividadAntes(fk);
+}
+// Las planillas de un turno, en orden. Casi siempre es una sola; si a mitad del turno cambió el
+// precio, son dos (o más): la que se cerró en ese momento y la que siguió.
+function planillasDeTurno(fk, ti){
+  const base=planillaBase(diffDiasFk(FK_INICIO, fk), ti);
+  if(base==null) return [];
+  const primera=base+cortesAntes(fk, ti), n=cortesEn(fk, ti), lista=[];
+  for(let i=0;i<=n;i++) lista.push(primera+i);
+  return lista;
+}
+// La planilla EN CURSO de un turno: la última (las anteriores ya se cerraron por cambio de precio)
+function planillaNum(diffDays, ti){
+  if(diffDays<0) return null;
+  const lista=planillasDeTurno(fkMasDias(FK_INICIO, diffDays), ti);
+  return lista.length ? lista[lista.length-1] : null;
 }
 function fkMasDias(fk, n){
   const d=new Date(fk+'T12:00:00'); d.setDate(d.getDate()+n);
@@ -723,11 +743,117 @@ function nochesSinActividadAntes(fk){
   for(let y=y0;y<=y1;y++) NOCHES_SIN_ACTIVIDAD.forEach(md=>{ const g=y+'-'+md; if(g>=FK_INICIO && g<fk) n++; });
   return n;
 }
-function armarTurno(fk, ti){
+// ═══ Cortes de planilla: cambio de precio a mitad de turno ═══
+// En el papel, cuando cambia el precio a mitad de turno "se cierra la planilla y arranca la
+// siguiente" (definido por Pablo el 19/12/2026). Ese turno gasta DOS números del talonario y
+// todos los turnos que siguen quedan corridos uno. Acá es igual:
+//   · el empleado toca "Cambió el precio": la planilla se cierra con las lecturas de ese momento
+//     y los precios viejos, y se abre la siguiente, en el mismo turno, para los precios nuevos;
+//   · el turno cerrado queda con la marca corte:true (es la constancia del corte);
+//   · cada corte se anota además en el documento cortesPlanilla, que es el índice que leen las
+//     dos plataformas para numerar: {fk, ti, num} = "la planilla num, del turno ti del día fk,
+//     se cerró por cambio de precio; el turno siguió en la num+1".
+// Un corte que alguna vez se conoció no se olvida solo: la lista que se usa es la de la base MÁS
+// lo que esta computadora ya sabía MÁS las marcas de los turnos cerrados, y lo que le falte a la
+// base se le vuelve a anotar. Para anular un corte hecho por error hay que ponerlo en "anulados".
+const CORTES_DOC = 'cortesPlanilla';
+const CORTES_LOCAL = 'vm_cortes_planilla';     // copia en esta computadora (la comparte con Stock Nochero: mismo sitio)
+const CORTES_DESDE = '2026-12-19';             // antes de esta fecha no existían los cortes
+let cortes = [];                // la lista vigente, ordenada por número
+let _cortesBase = null;         // lo último que se leyó del documento de la base; null = todavía no se leyó
+let _cortesExtra = [];          // los que se saben por otro lado: la copia local y las marcas de los turnos cerrados
+function cortesValidos(lista){
+  const vistos = new Set(), r = [];
+  (Array.isArray(lista) ? lista : []).forEach(c=>{
+    if(!c || typeof c!=='object') return;
+    const fk = String(c.fk||''), ti = Number(c.ti), num = Number(c.num);
+    if(!/^\d{4}-\d\d-\d\d$/.test(fk) || fk < CORTES_DESDE) return;
+    if(!(ti===0 || ti===1 || ti===2) || !Number.isInteger(num) || num < P0) return;
+    if(esSinActividad(fk, ti) || vistos.has(num)) return;
+    vistos.add(num);
+    r.push({fk, ti, num, hora:String(c.hora||''), por:String(c.por||'')});
+  });
+  return r.sort((a,b)=>a.num-b.num);
+}
+function cortesAnulados(){ return (_cortesBase && Array.isArray(_cortesBase.anulados)) ? _cortesBase.anulados.map(Number) : []; }
+// Rearma la lista vigente. Devuelve true si cambió (cambia la numeración de ahí en adelante).
+function recalcularCortes(){
+  const anulados = cortesAnulados();
+  const todos = cortesValidos(((_cortesBase && _cortesBase.cortes) || []).concat(_cortesExtra)).filter(c=>anulados.indexOf(c.num)<0);
+  if(JSON.stringify(todos)===JSON.stringify(cortes)) return false;
+  cortes = todos;
+  try{ localStorage.setItem(CORTES_LOCAL, JSON.stringify({cortes})); }catch(e){}
+  return true;
+}
+function cortesQueFaltanEnBase(){
+  const ya = cortesValidos((_cortesBase && _cortesBase.cortes) || []);
+  return cortes.filter(c=>!ya.some(x=>x.num===c.num));
+}
+// Lee el índice de la base. {ok:true, cambio} o {ok:false, error}; si no se pudo leer, sigue lo que ya se sabía.
+async function cargarCortes(){
+  const r = await fbLeer(CORTES_DOC);
+  if(!r.ok) return {ok:false, error:r.error};
+  _cortesBase = (r.existe && r.datos && typeof r.datos==='object' && !Array.isArray(r.datos)) ? r.datos : {};
+  const cambio = recalcularCortes();
+  if(cortesQueFaltanEnBase().length) anotarCortesEnBase();      // por detrás: la base se pone al día
+  return {ok:true, cambio};
+}
+// Los cortes que constan en los turnos cerrados (la marca corte:true)
+function absorberCortes(cerrados){
+  let nuevos = 0;
+  try{
+    Object.values(cerrados||{}).forEach(c=>{
+      if(!c || typeof c!=='object' || c.corte!==true || typeof c.planilla!=='number' || !c.fk) return;
+      if(_cortesExtra.some(x=>x && Number(x.num)===c.planilla)) return;
+      _cortesExtra.push({fk:c.fk, ti:tiFromNombre(c.turno), num:c.planilla, hora:c.hora||'', por:c.cerradoPor||''}); nuevos++;
+    });
+  }catch(e){ console.warn('absorberCortes:', e); }
+  const cambio = nuevos ? recalcularCortes() : false;
+  if(cambio && _cortesBase && cortesQueFaltanEnBase().length) anotarCortesEnBase();
+  return cambio;
+}
+// Anota en la base los cortes que esta pantalla conoce y la base todavía no. Se puede llamar las veces que haga falta.
+let _anotandoCortes = null;
+function anotarCortesEnBase(){
+  if(_anotandoCortes) return _anotandoCortes;
+  _anotandoCortes = (async()=>{
+    try{
+      const r = await fbActualizar(CORTES_DOC, (d)=>{
+        const base = (d && typeof d==='object' && !Array.isArray(d)) ? d : {};
+        const anulados = Array.isArray(base.anulados) ? base.anulados.map(Number) : [];
+        const ya = cortesValidos(base.cortes);
+        const faltan = cortes.filter(c=>!ya.some(x=>x.num===c.num) && anulados.indexOf(c.num)<0);
+        if(!faltan.length) return fbCancelar({datos:base});
+        return Object.assign({}, base, {cortes:cortesValidos(ya.concat(faltan))});
+      });
+      if(r.ok || r.cancelado){ _cortesBase = r.datos || _cortesBase || {}; recalcularCortes(); return true; }
+      return false;
+    }catch(e){ console.warn('anotarCortesEnBase:', e); return false; }
+    finally{ _anotandoCortes = null; }
+  })();
+  return _anotandoCortes;
+}
+function ordenTurno(fk, ti){ return fk+'#'+ti; }
+function cortesAntes(fk, ti){ const o=ordenTurno(fk, ti); let n=0; cortes.forEach(c=>{ if(ordenTurno(c.fk, c.ti) < o) n++; }); return n; }
+function cortesEn(fk, ti){ let n=0; cortes.forEach(c=>{ if(c.fk===fk && c.ti===ti) n++; }); return n; }
+// ¿Esa planilla se cerró por cambio de precio? (hay otra después, del mismo turno)
+function esPlanillaCortada(num){ return cortes.some(c=>c.num===num); }
+// Arranque: lo que esta computadora ya sabía (después se pone al día con la base)
+try{ const g = JSON.parse(localStorage.getItem(CORTES_LOCAL)||'null'); if(g && Array.isArray(g.cortes)) _cortesExtra = g.cortes.slice(); }catch(e){}
+recalcularCortes();
+
+// 'num' elige una planilla puntual del turno (el administrador, para abrir la primera parte de
+// un turno con corte); sin 'num' es la que está en curso (la última).
+function armarTurno(fk, ti, num){
   const diff=diffDiasFk(FK_INICIO, fk);
-  const num=planillaNum(diff,ti);
+  const lista=planillasDeTurno(fk, ti);
+  const pedida=(num!=null && lista.indexOf(num)>=0);
+  const elegida=pedida ? num : (lista.length ? lista[lista.length-1] : null);
   const fecha=new Date(fk+'T12:00:00').toLocaleDateString('es-AR');
-  return {fk,ti,diff,num,nombre:TURNOS[ti],fecha,hora:ahoraAR().hhmm};
+  const t={fk,ti,diff,num:elegida,nombre:TURNOS[ti],fecha,hora:ahoraAR().hhmm};
+  if(lista.length>1){ t.partes=lista.length; t.parte=lista.indexOf(elegida)+1; }
+  if(pedida) t.fija=true;
+  return t;
 }
 // Horarios formales: 6:00 / 14:00 / 22:00. Gracia para cerrar: hasta 1:15 después.
 // Cortes por defecto: 7:15 / 15:15 / 23:15.
@@ -782,15 +908,23 @@ function turnosValidos(cerrados){
 }
 function esc(s){return String(s==null?'':s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
 function fkDisplay(fk){const[y,m,d]=fk.split('-');return`${parseInt(d)}/${parseInt(m)}/${y}`;}
+// Las planillas de un día, en orden. Son tres (mañana, tarde y noche) salvo que algún turno haya
+// tenido un corte por cambio de precio: ese turno aporta una por cada parte (parte 1 de 2, 2 de 2).
 function planillasDia(fk){
-  const diff=diffDiasFk(FK_INICIO,fk);
-  return TURNOS.map((_,ti)=>({
-    ti, nombre:TURNOS[ti],
-    num:planillaNum(diff,ti),
-    k:planillaNum(diff,ti)?`T${planillaNum(diff,ti)}`:null,
-    sinActividad:esSinActividad(fk,ti)
-  }));
+  const r=[];
+  TURNOS.forEach((_,ti)=>{
+    const lista=planillasDeTurno(fk, ti);
+    if(!lista.length){ r.push({ti, nombre:TURNOS[ti], num:null, k:null, sinActividad:esSinActividad(fk,ti)}); return; }
+    lista.forEach((num,i)=>{
+      const p={ti, nombre:TURNOS[ti], num, k:`T${num}`, sinActividad:false};
+      if(lista.length>1){ p.parte=i+1; p.partes=lista.length; }
+      r.push(p);
+    });
+  });
+  return r;
 }
+// "tarde" o, si el turno tuvo corte, "tarde · 1.ª parte"
+function etiquetaParte(p){ return (p && p.partes>1) ? ` · ${p.parte}.ª parte` : ''; }
 // Devuelve el jueves (YYYY-MM-DD) que inicia la semana que contiene a fk
 function weekStartFk(fk){
   const d = new Date(fk+'T12:00:00');
@@ -1139,6 +1273,7 @@ async function descargarRespaldo(){
       borradores: await leer('draftActual') || {},
       cobranzas: await leer('cobranzas') || [],
       papelera: await leer('papelera') || {},
+      cortesDePlanilla: await leer(CORTES_DOC) || {},      // los cortes por cambio de precio: sin ellos no se puede rearmar la numeración
       mesesArchivados: await mesesArchivados(),
     };
     const txt = JSON.stringify(datos, null, 1);
@@ -1188,9 +1323,9 @@ document.addEventListener('DOMContentLoaded', async ()=>{
   const sel=document.getElementById('sel-user');
   USERS.forEach(u=>{const o=document.createElement('option');o.value=u.id;o.textContent=u.name+(u.role==='admin'?' (Admin)':'');sel.appendChild(o);});
   pintarLoginInfo();
-  const rb = await fbLeer('bloqueados');
+  const [rb] = await Promise.all([fbLeer('bloqueados'), cargarCortes()]);
   if(rb.ok && rb.datos && typeof rb.datos==='object') bloqueados = rb.datos;
-  pintarLoginInfo();     // ahora con la hora real, por si el reloj de la computadora está mal
+  pintarLoginInfo();     // ahora con la hora real (por si el reloj de la computadora está mal) y los cortes de planilla al día
   await cargarUsuariosExtra();
   limpiarEspejosViejos();
 });
@@ -1275,12 +1410,26 @@ async function latido(){
     if(enLogin) pintarLoginInfo(); else pintarAvisoTurnoViejo();
     if(_latidos % 10 === 0){
       const passVacio = !(document.getElementById('inp-pass').value);
+      // Los cortes de planilla (cambio de precio) cambian la numeración: la pantalla de ingreso y
+      // el panel se ponen al día solos. Una planilla que alguien tiene abierta no cambia de número.
+      const rc = await cargarCortes();
+      if(rc.ok && rc.cambio && document.getElementById('screen-login').classList.contains('active')) pintarLoginInfo();
       await buscarActualizacion(enLogin && passVacio);
     }
   }catch(e){ console.warn('latido:', e); }
 }
 setInterval(latido, 30000);
-document.addEventListener('visibilitychange', ()=>{ if(!document.hidden){ try{ if(document.getElementById('screen-login').classList.contains('active')) pintarLoginInfo(); else pintarAvisoTurnoViejo(); }catch(e){} } });
+// Un corte hecho desde otra pestaña de esta misma computadora se sabe al instante
+window.addEventListener('storage', (e)=>{
+  if(!e || e.key!==CORTES_LOCAL) return;
+  try{
+    const g = JSON.parse(e.newValue||'null');
+    if(!g || !Array.isArray(g.cortes)) return;
+    g.cortes.forEach(c=>{ if(c && !_cortesExtra.some(x=>x && Number(x.num)===Number(c.num))) _cortesExtra.push(c); });
+    if(recalcularCortes() && document.getElementById('screen-login').classList.contains('active')) pintarLoginInfo();
+  }catch(_){}
+});
+document.addEventListener('visibilitychange',()=>{ if(!document.hidden){ try{ if(document.getElementById('screen-login').classList.contains('active')) pintarLoginInfo(); else pintarAvisoTurnoViejo(); }catch(e){} } });
 // Si quedan cambios sin subir, el navegador pregunta antes de cerrar la pestaña.
 window.addEventListener('beforeunload', (e)=>{ if(hayGuardadosPendientes()){ e.preventDefault(); e.returnValue=''; return ''; } });
 
@@ -1292,12 +1441,18 @@ window.addEventListener('beforeunload', (e)=>{ if(hayGuardadosPendientes()){ e.p
 // lo cargado encima terminara pisando lo que ya estaba guardado.)
 let _reintento = null;
 let ESPERA_COLA_MS = 4000;
-async function abrirPlanilla(Tn){
+async function abrirPlanilla(Tn, vuelta){
   // Un turno sin número no tiene planilla (antes del arranque, o una noche sin actividad): no se abre nada
   if(!Tn || Tn.num==null){ document.getElementById('modal').innerHTML=''; toast('Ese turno no tiene planilla','error'); return false; }
   document.getElementById('modal').innerHTML = `<div class="modal-overlay"><div class="modal" style="max-width:320px"><p style="margin:0;font-size:14px;color:#374151"><i class="ti ti-refresh"></i> Cargando la planilla ${pStr(Tn.num)}…</p></div></div>`;
   await vaciarColaBorradores(ESPERA_COLA_MS);     // lo último que se tocó termina de subir antes de leer
   const r = await cargarEstadoTurno(Tn);
+  // Hubo un corte por cambio de precio que esta pantalla no conocía: la planilla de ese turno es otra
+  if(r.ok && r.renumerada){
+    if((vuelta||0) < 3) return abrirPlanilla(r.renumerada, (vuelta||0)+1);
+    r.ok = false; r.error = 'la numeración de planillas cambió mientras se abría; probá de nuevo';
+  }
+  _corteEnCurso = null;
   if(!r.ok){
     _reintento = ()=>abrirPlanilla(Tn);
     document.getElementById('modal').innerHTML = `
@@ -1378,8 +1533,8 @@ function usarEspejo(){
 }
 
 // ═══ Admin: abrir cualquier planilla (desde el 10/7) para cargar, editar o reabrir ═══
-async function abrirPlanillaAdmin(fk, ti){
-  const t = armarTurno(fk, ti);
+async function abrirPlanillaAdmin(fk, ti, num){
+  const t = armarTurno(fk, ti, num);
   if(t.num==null){ toast(esSinActividad(fk, ti) ? 'Esa noche no se trabaja (guardia policial): no lleva planilla' : 'Ese turno no tiene planilla', 'error'); return false; }
   document.getElementById('op-user-badge').textContent = currentUser.name+' · Admin';
   return abrirPlanilla(t);
@@ -1394,7 +1549,7 @@ async function volverAlPanel(){
 async function reabrirDesdeOperador(){
   const Tn = T;
   const ok = await confirmarReabrir(`T${Tn.num}`, true);
-  if(ok) await abrirPlanilla(armarTurno(Tn.fk, Tn.ti));
+  if(ok) await abrirPlanilla(armarTurno(Tn.fk, Tn.ti, Tn.num));
 }
 
 // Selector de turno durante la ventana de cambio (5:45-7:15 / 13:45-15:15 / 21:45-23:15)
@@ -1432,13 +1587,15 @@ async function doLogin(){
   msg.innerHTML='<div class="alert alert-info"><i class="ti ti-refresh"></i> Verificando...</div>';
   const sinConexion = '<div class="alert alert-danger"><i class="ti ti-wifi-off"></i><span>No hay conexión con la base, así que no se puede verificar el ingreso. Revisá internet y probá de nuevo.</span></div>';
 
-  const [rp, rb, rv] = await Promise.all([
+  const [rp, rb, rv, rk] = await Promise.all([
     fbLeer('passes', FB_BASE_NOCHERO), // misma fuente de contraseñas que Stock Nochero
     fbLeer('bloqueados'),
-    fbLeer('version')
+    fbLeer('version'),
+    cargarCortes()                     // los cortes por cambio de precio: de ellos depende el número de planilla
   ]);
   // Si no se pudieron leer, NO se cae a las contraseñas de fábrica ni se da la real por incorrecta
-  if(!rp.ok || !rb.ok){ msg.innerHTML = sinConexion; return; }
+  // (ni se le asigna a nadie un número de planilla sin saber si hubo un corte)
+  if(!rp.ok || !rb.ok || !rk.ok){ msg.innerHTML = sinConexion; return; }
   const passes = (rp.datos && typeof rp.datos==='object') ? rp.datos : {};
   bloqueados = (rb.datos && typeof rb.datos==='object') ? rb.datos : {};
   // Freno de emergencia: la base puede decir "por debajo de tal versión, no se usa más"
@@ -1463,11 +1620,13 @@ async function doLogin(){
     pintarAvisoVersion();
     return;
   }
-  const v = ventanaCambio();
+  let v = ventanaCambio();
   let saliente = false;
   if(v){
     const rc = await fbLeer('turnosCerrados');
     if(!rc.ok){ msg.innerHTML = sinConexion; return; }
+    // Un corte que consta en un turno cerrado y todavía no estaba en el índice: se toma en cuenta ya
+    if(absorberCortes(rc.datos)) v = ventanaCambio() || v;
     saliente = !(rc.datos||{})[`T${v.saliente.num}`];
   }
   currentUser=user;
@@ -1555,14 +1714,22 @@ function limpiarEspejosViejos(){
 async function cargarEstadoTurno(Tn){
   Tn = Tn || T;
   const key = `T${Tn.num}`;
-  const [rc, rd, rp, rk] = await Promise.all([
-    fbLeer('turnosCerrados'), fbLeer('draftActual'), fbLeer('precios'), fbLeer('kerosenoEstado')
+  const [rc, rd, rp, rk, rx] = await Promise.all([
+    fbLeer('turnosCerrados'), fbLeer('draftActual'), fbLeer('precios'), fbLeer('kerosenoEstado'), cargarCortes()
   ]);
-  const mal = [rc, rd, rp, rk].find(r=>!r.ok);
+  const mal = [rc, rd, rp, rk, rx].find(r=>!r.ok);
   if(mal) return {ok:false, error:mal.error};
   const esMapa = (x)=> x && typeof x==='object' && !Array.isArray(x);
   const cerrados = esMapa(rc.datos) ? rc.datos : {};
   const draft = esMapa(rd.datos) ? rd.datos : {};
+  // Cortes por cambio de precio: con el índice recién leído y las marcas de los turnos cerrados,
+  // la planilla en curso de este turno puede ser OTRA (hubo un corte que esta pantalla no conocía).
+  // En ese caso no se abre esta: se le avisa al que llamó, que abre la que corresponde.
+  absorberCortes(cerrados);
+  if(!Tn.fija && Tn.num!=null){
+    const vigente = armarTurno(Tn.fk, Tn.ti);
+    if(vigente.num!=null && vigente.num!==Tn.num) return {ok:true, renumerada:vigente};
+  }
   let cerrado = esMapa(cerrados[key]) ? cerrados[key] : null;
   let enArchivo = false;
   const actual = turnoActual().num;
@@ -1853,11 +2020,20 @@ function detectarAdvertenciasPrecios(){
   });
   return avisos;
 }
+// ¿Los precios de esta planilla son los mismos que los de ese turno cerrado?
+function preciosIgualesA(c){
+  if(!c || !c.precios || typeof c.precios!=='object') return false;
+  return PRODUCTOS.every(p=> (p==='Kerosene' && !kerosenoActivo) || (Number(precios[p])||0)===(Number(c.precios[p])||0));
+}
 function renderAvisosPrecios(){
   const el = document.getElementById('avisos-precios-wrap');
   if(!el) return;
   const avisos = detectarAdvertenciasPrecios();
-  el.innerHTML = avisos.map(t=>`<div class="aviso-box aviso-warning"><i class="ti ti-alert-triangle"></i><span>${t}</span></div>`).join('');
+  // Planilla que arrancó por un cambio de precio y todavía tiene los precios de la anterior: falta cargar los nuevos
+  const ant = turnosCerrados[`T${T.num-1}`];
+  const faltanNuevos = (T.num!=null && !turnosCerrados[`T${T.num}`] && esPlanillaCortada(T.num-1) && preciosIgualesA(ant))
+    ? `<div class="aviso-box aviso-warning" id="aviso-precios-nuevos"><i class="ti ti-cut"></i><span>Esta planilla arrancó por un <strong>cambio de precio</strong> y todavía tiene los precios de la ${pStr(T.num-1)}. <strong>Cargá los precios nuevos</strong> antes de seguir.</span></div>` : '';
+  el.innerHTML = faltanNuevos + avisos.map(t=>`<div class="aviso-box aviso-warning"><i class="ti ti-alert-triangle"></i><span>${t}</span></div>`).join('');
 }
 
 // ═══════════════════════════════════════════════════
@@ -1919,18 +2095,33 @@ function nombresOficialesDe(nombres){
   return oficial;
 }
 // Todos los nombres de cuenta corriente que la planilla conoce: turnos cerrados + este turno
-function nombresDeCuentaCorriente(){
+function nombresDeCuentaCorriente(cerrados){
   const lista=[];
-  Object.values(turnosCerrados||{}).forEach(c=>{
+  Object.values(cerrados||turnosCerrados||{}).forEach(c=>{
     if(c && Array.isArray(c.cuentaCorriente)) c.cuentaCorriente.forEach(r=>{ if(r && r.cliente) lista.push(r.cliente); });
   });
   (cuentaCorriente||[]).forEach(r=>{ if(r && r.cliente) lista.push(r.cliente); });
   return lista;
 }
+// El nombre con el que se guarda cada cliente. MANDA cómo figura en los turnos ya cerrados (la
+// forma más usada ahí); lo cargado en este turno solo decide para un cliente que todavía no tiene
+// ninguna carga cerrada. Así un nombre que se corrigió en la base (apellido primero) no se vuelve
+// a torcer porque en una planilla abierta haya quedado escrito a la manera vieja.
+// 'cerrados' (opcional): los turnos cerrados contra los que comparar, si no son los de la memoria.
+function nombresOficiales(cerrados){
+  const delHistorial=[], deEsteTurno=[];
+  Object.values(cerrados||turnosCerrados||{}).forEach(c=>{
+    if(c && Array.isArray(c.cuentaCorriente)) c.cuentaCorriente.forEach(r=>{ if(r && r.cliente) delHistorial.push(r.cliente); });
+  });
+  (cuentaCorriente||[]).forEach(r=>{ if(r && r.cliente) deEsteTurno.push(r.cliente); });
+  const oficial = nombresOficialesDe(delHistorial);
+  nombresOficialesDe(deEsteTurno).forEach((v,id)=>{ const h = oficial.get(id); if(h) h.usos += v.usos; else oficial.set(id, v); });
+  return oficial;
+}
 // Lista aprendida: un renglón por cliente, con el nombre que se usa siempre y cuántas cargas tiene.
 function clientesConocidos(){
   const salida=[];
-  nombresOficialesDe(nombresDeCuentaCorriente()).forEach((v,id)=>{
+  nombresOficiales().forEach((v,id)=>{
     salida.push({id, clave:claveCliente(v.nombre), nombre:v.nombre, usos:v.usos});
   });
   return salida.sort((a,b)=>b.usos-a.usos);
@@ -1941,7 +2132,7 @@ function resolverCliente(texto){
   const escrito = limpiarNombre(texto);
   const id = identidadCliente(escrito);
   if(!id) return escrito;
-  const v = nombresOficialesDe(nombresDeCuentaCorriente()).get(id);
+  const v = nombresOficiales().get(id);
   return (v && v.nombre) || escrito;
 }
 // Distancia de edición (Levenshtein) para detectar errores de tipeo
@@ -2387,14 +2578,21 @@ function renderOperador(){
   // solo se guardan desde la planilla del turno en curso, nunca desde una vieja.
   const bCerrar = document.getElementById('btn-cerrar-turno'); if(bCerrar) bCerrar.style.display = cerrado ? 'none' : '';
   const bPrecios = document.getElementById('btn-guardar-precios'); if(bPrecios) bPrecios.style.display = (cerrado || !esPlanillaVigente()) ? 'none' : '';
+  // El corte por cambio de precio es de la planilla que se está trabajando: no de una vieja ni de una cerrada
+  const bCorte = document.getElementById('btn-corte-precio'); if(bCorte) bCorte.style.display = (cerrado || !esPlanillaVigente() || (T.partes && T.parte < T.partes)) ? 'none' : '';
   pintarAvisoTurnoViejo();
   document.getElementById('adm-mode-banner').innerHTML = esAdmin ? `
     <div style="background:#185FA5;color:#fff;border-radius:10px;padding:10px 16px;margin-bottom:12px;display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
       <span style="font-weight:700;font-size:13.5px"><i class="ti ti-shield"></i> MODO ADMINISTRADOR — editando planilla ${pStr(T.num)} (${T.nombre} · ${T.fecha})</span>
       <button class="btn btn-sm" style="background:#fff" onclick="volverAlPanel()"><i class="ti ti-arrow-left"></i> Volver al panel</button>
     </div>` : '';
+  // Un turno con corte por cambio de precio tiene dos planillas: se dice cuál es esta
+  const cortada = esPlanillaCortada(T.num) || !!(turnosCerrados[`T${T.num}`] && turnosCerrados[`T${T.num}`].corte);
+  const infoCorte = cortada
+      ? ` <span class="badge" id="badge-corte" style="margin-left:8px;background:#E6F1FB;color:#0C447C"><i class="ti ti-cut"></i> cerrada por cambio de precio — el turno siguió en la ${pStr(T.num+1)}</span>`
+      : (esPlanillaCortada(T.num-1) && T.partes>1 ? ` <span class="badge" id="badge-corte" style="margin-left:8px;background:#E6F1FB;color:#0C447C"><i class="ti ti-cut"></i> sigue a la ${pStr(T.num-1)}, que se cerró por cambio de precio</span>` : '');
   document.getElementById('op-planilla-info').innerHTML =
-    `Planilla <strong>${pStr(T.num)}</strong> · Turno <strong>${T.nombre}</strong> · ${T.fecha}` +
+    `Planilla <strong>${pStr(T.num)}</strong> · Turno <strong>${T.nombre}</strong> · ${T.fecha}` + infoCorte +
     (cerrado ? ` <span class="badge badge-out" style="margin-left:8px"><i class="ti ti-lock"></i> Cerrada</span> <button class="btn btn-sm" style="margin-left:8px" onclick="imprimirTurno(${T.num})"><i class="ti ti-file-download"></i> Exportar PDF</button>${esAdmin?` <button class="btn btn-sm" style="margin-left:8px;color:#185FA5;border-color:#185FA5" onclick="reabrirDesdeOperador()"><i class="ti ti-lock-open"></i> Reabrir para editar</button>`:''}` : ` <span class="badge badge-ok" style="margin-left:8px">Abierta</span>`) +
     (ventanaCambio() && !esAdmin ? ` <button class="btn btn-sm" style="margin-left:8px;color:#185FA5;border-color:#185FA5" onclick="reabrirSelector()"><i class="ti ti-arrows-exchange"></i> Cambiar turno</button>` : '');
 
@@ -2911,16 +3109,63 @@ async function trasCierreFallido(incierto){
 }
 let _cerrando = false;       // hay un cierre en marcha: un segundo clic no hace nada
 let _tareasFondo = Promise.resolve();
+let _corteEnCurso = null;    // 'T19760' mientras está a la vista la confirmación de un cierre POR CAMBIO DE PRECIO de esa planilla
 
-async function confirmarCierre(){
+// ═══ Cambio de precio a mitad de turno ═══
+// Por qué no se puede cortar esta planilla (texto para mostrar), o null si se puede.
+function motivoNoCorte(){
+  if(!_estadoDe || T.num==null || _estadoDe!==`T${T.num}`) return 'Volvé a abrir la planilla';
+  if(_cerradosAca[_estadoDe] || turnosCerrados[_estadoDe]) return 'Esta planilla ya está cerrada';
+  if(T.partes && T.parte < T.partes) return 'Esta planilla ya se cortó por un cambio de precio: el turno siguió en la '+pStr(T.num+1);
+  const v = ventanaCambio(), a = turnoActual();
+  const esDe = (t)=> !!t && t.fk===T.fk && t.ti===T.ti;
+  if(v && esDe(v.saliente)) return 'Estás en el horario de cambio de turno: <strong>cerrá el turno normalmente</strong>. El que entra arranca su planilla con el precio nuevo, sin gastar un número de más.';
+  if(!(esDe(a) || (v && esDe(v.entrante)))) return 'Esta planilla no es la del turno en curso. El corte por cambio de precio se hace solo en la planilla que se está trabajando ahora.';
+  return null;
+}
+function iniciarCortePrecio(){
   if(_cerrando) return;
+  const motivo = motivoNoCorte();
+  if(motivo){
+    document.getElementById('modal').innerHTML = `
+      <div class="modal-overlay"><div class="modal" style="max-width:480px">
+        <h2><i class="ti ti-info-circle"></i> No hace falta cortar esta planilla</h2>
+        <p style="text-align:left">${motivo}</p>
+        <div class="modal-btns"><button class="btn btn-primary" onclick="document.getElementById('modal').innerHTML=''">Entendido</button></div>
+      </div></div>`;
+    return;
+  }
+  document.getElementById('modal').innerHTML = `
+    <div class="modal-overlay"><div class="modal" style="max-width:540px">
+      <h2><i class="ti ti-cut"></i> Cambió el precio a mitad de turno</h2>
+      <p style="text-align:left;line-height:1.55">Igual que en el papel: <strong>se cierra esta planilla y arranca la siguiente</strong>.</p>
+      <div style="text-align:left;font-size:13.5px;line-height:1.6;background:#f9fafb;border:1px solid #e5e7eb;border-radius:8px;padding:10px 14px;margin-bottom:12px">
+        <strong>1.</strong> Dejá en esta planilla (<strong>${pStr(T.num)}</strong>) los precios de <strong>antes</strong> del cambio.<br>
+        <strong>2.</strong> Cargá el <strong>Final</strong> de cada pico tal como está el aforador en este momento, y la caja hasta acá.<br>
+        <strong>3.</strong> Al confirmar, esta planilla se cierra y se abre la <strong>${pStr(T.num+1)}</strong>, en este mismo turno: ahí cargás los precios nuevos y seguís.
+      </div>
+      <p style="text-align:left;font-size:12.5px;color:#6b7280">Las planillas de los turnos que siguen se corren un número, igual que el talonario. Si el precio cambia justo en el cambio de turno, no hace falta cortar: se cierra el turno como siempre.</p>
+      <div class="modal-btns">
+        <button class="btn" onclick="document.getElementById('modal').innerHTML=''">Cancelar</button>
+        <button class="btn btn-primary" onclick="confirmarCierre({corte:true})"><i class="ti ti-arrow-right"></i> Seguir</button>
+      </div>
+    </div></div>`;
+}
+
+async function confirmarCierre(opciones){
+  if(_cerrando) return;
+  const conCorte = !!(opciones && opciones.corte);
+  _corteEnCurso = null;
   const key = `T${T.num}`;
   if(_estadoDe!==key){ toast('Volvé a abrir la planilla antes de cerrarla','error'); return; }
   if(_cerradosAca[key] || turnosCerrados[key]){ toast('Esta planilla ya está cerrada','error'); return; }
+  if(conCorte && motivoNoCorte()){ iniciarCortePrecio(); return; }
   // Se trae lo último de la base: puede que la planilla anterior haya cerrado recién (y haya
   // que poner al día los Iniciales), o que esta misma ya la haya cerrado otra pantalla.
-  const rc = await fbLeer('turnosCerrados');
+  // Para un corte se mira además que nadie haya empezado una planilla posterior.
+  const [rc, rdc] = await Promise.all([fbLeer('turnosCerrados'), conCorte ? fbLeer('draftActual') : Promise.resolve({ok:true, datos:{}})]);
   if(_estadoDe!==key) return;
+  if(rc.ok && !rdc.ok){ rc.ok = false; rc.error = rdc.error; }
   if(!rc.ok){
     document.getElementById('modal').innerHTML = `
       <div class="modal-overlay"><div class="modal" style="max-width:480px">
@@ -2928,17 +3173,32 @@ async function confirmarCierre(){
         <p>No se puede cerrar el turno ahora (${esc(rc.error)}). Lo que cargaste sigue a salvo. Probá de nuevo en un minuto.</p>
         <div class="modal-btns">
           <button class="btn" onclick="document.getElementById('modal').innerHTML=''">Cerrar</button>
-          <button class="btn btn-primary" onclick="confirmarCierre()"><i class="ti ti-refresh"></i> Reintentar</button>
+          <button class="btn btn-primary" onclick="confirmarCierre(${conCorte?'{corte:true}':''})"><i class="ti ti-refresh"></i> Reintentar</button>
         </div>
       </div></div>`;
     return;
   }
   turnosCerrados = (rc.datos && typeof rc.datos==='object' && !Array.isArray(rc.datos)) ? rc.datos : {};
+  absorberCortes(turnosCerrados);
   if(turnosCerrados[key]){
     const quien = turnosCerrados[key].cerradoPor;
     await abrirPlanilla(T);
     toast(`Este turno ya fue cerrado por ${quien}. Se recargó la pantalla.`,'error');
     return;
+  }
+  if(conCorte){
+    // Si ya hay una planilla posterior empezada o cerrada, cortar esta le cambiaría el número a esa
+    const posteriores = Object.keys(turnosCerrados).concat(Object.keys((rdc.datos && typeof rdc.datos==='object') ? rdc.datos : {}))
+      .filter(k=>/^T\d+$/.test(k)).map(k=>Number(k.slice(1))).filter(n=>n>T.num).sort((a,b)=>a-b);
+    if(posteriores.length){
+      document.getElementById('modal').innerHTML = `
+        <div class="modal-overlay"><div class="modal" style="max-width:480px">
+          <h2 style="color:#A32D2D"><i class="ti ti-alert-triangle"></i> No se puede cortar esta planilla</h2>
+          <p style="text-align:left">Ya hay una planilla posterior empezada (${pStr(posteriores[0])}): si se cortara esta, esa quedaría con el número cambiado.<br><br>Cerrá este turno normalmente y avisale a Franco.</p>
+          <div class="modal-btns"><button class="btn btn-primary" onclick="document.getElementById('modal').innerHTML=''">Entendido</button></div>
+        </div></div>`;
+      return;
+    }
   }
   const alDia = ponerAlDiaIniciales();
   if(alDia.length) guardarDraft();
@@ -2956,6 +3216,15 @@ async function confirmarCierre(){
       </div>`;
     return;
   }
+  if(conCorte && !(mediciones.reduce((s,m)=>s+(litrosDePico(m)||0),0) > 0)){
+    document.getElementById('modal').innerHTML = `
+      <div class="modal-overlay"><div class="modal" style="max-width:480px">
+        <h2><i class="ti ti-info-circle"></i> No hace falta cortar esta planilla</h2>
+        <p style="text-align:left">En esta planilla todavía <strong>no hay litros vendidos</strong>: no hay nada que cerrar con el precio viejo. Cargá los precios nuevos acá mismo y seguí.</p>
+        <div class="modal-btns"><button class="btn btn-primary" onclick="document.getElementById('modal').innerHTML=''">Entendido</button></div>
+      </div></div>`;
+    return;
+  }
   const {totalCombustibles, diferencia} = calcularTotales();
   const totalNoEfectivo = MEDIOS_PAGO.filter(m=>m.id!=='efectivo').reduce((s,m)=>s+(pagos[m.id]||0),0);
   const efectivoEsperado = totalCombustibles - totalNoEfectivo;
@@ -2967,13 +3236,17 @@ async function confirmarCierre(){
   if(T.num-1>=P0 && !turnosCerrados[`T${T.num-1}`]) paraRevisar.push(`La planilla anterior (${pStr(T.num-1)}) todavía no está cerrada: los Iniciales no se pueden comparar con sus Finales.`);
   detectarAdvertenciasMediciones().filter(a=>a.tipo==='warning').forEach(a=>paraRevisar.push(a.texto));
   detectarAdvertenciasPrecios().forEach(t=>paraRevisar.push(t));
+  if(esPlanillaCortada(T.num-1) && preciosIgualesA(turnosCerrados[`T${T.num-1}`])) paraRevisar.push(`Los precios son los <strong>mismos</strong> que en la planilla ${pStr(T.num-1)}, que se cerró por cambio de precio. Revisá que hayas cargado los precios nuevos.`);
   const avisoRevisar = paraRevisar.length
     ? `<div style="background:#FAEEDA;color:#633806;border-radius:8px;padding:10px 14px;margin-bottom:12px;font-size:12.5px;text-align:left;line-height:1.5"><strong><i class="ti ti-alert-triangle"></i> Antes de confirmar, revisá:</strong><br>${paraRevisar.map(t=>'• '+t).join('<br>')}</div>` : '';
+  if(conCorte) _corteEnCurso = key;
+  const avisoCorte = conCorte
+    ? `<div id="aviso-corte" style="background:#E6F1FB;color:#0C447C;border-radius:8px;padding:10px 14px;margin-bottom:12px;font-size:13px;text-align:left;line-height:1.5"><strong><i class="ti ti-cut"></i> Cierre por cambio de precio.</strong> Esta planilla queda cerrada con los precios de <strong>antes</strong> del cambio y se abre la <strong>${pStr(T.num+1)}</strong>, en este mismo turno, para los precios nuevos. Las planillas de los turnos que siguen se corren un número.</div>` : '';
   document.getElementById('modal').innerHTML = `
     <div class="modal-overlay">
       <div class="modal">
-        <h2><i class="ti ti-lock"></i> Confirmar cierre</h2>
-        ${avisoEfectivo}${avisoRevisar}
+        <h2><i class="ti ti-${conCorte?'cut':'lock'}"></i> ${conCorte?'Cerrar por cambio de precio':'Confirmar cierre'}</h2>
+        ${avisoCorte}${avisoEfectivo}${avisoRevisar}
         <p>Planilla <strong>${pStr(T.num)}</strong> · Turno <strong>${T.nombre}</strong> · ${T.fecha}<br><br>
         Total combustibles: <strong>$${totalCombustibles.toLocaleString('es-AR')}</strong><br>
         Efectivo esperado: <strong>$${efectivoEsperado.toLocaleString('es-AR')}</strong><br>
@@ -2982,8 +3255,8 @@ async function confirmarCierre(){
         Diferencia de caja: <strong>$${diferencia.toLocaleString('es-AR')}</strong><br><br>
         Esta acción no se puede deshacer. ¿Confirmás el cierre?</p>
         <div class="modal-btns">
-          <button class="btn" onclick="document.getElementById('modal').innerHTML=''">Cancelar</button>
-          <button class="btn btn-green" onclick="cerrarTurno()">Confirmar cierre</button>
+          <button class="btn" onclick="_corteEnCurso=null;document.getElementById('modal').innerHTML=''">Cancelar</button>
+          <button class="btn btn-green" onclick="cerrarTurno()">${conCorte?'Cerrar y abrir la '+pStr(T.num+1):'Confirmar cierre'}</button>
         </div>
       </div>
     </div>`;
@@ -2992,9 +3265,11 @@ async function confirmarCierre(){
 // Deja las cargas de cuenta corriente con el nombre "de siempre" de cada cliente. Sin parámetro
 // trabaja sobre las cargas de este turno; con una lista, sobre esa lista (una copia, por ejemplo).
 // Solo cambia cómo está escrito el nombre; no toca litros ni importes. Devuelve cuántas cambió.
-function unificarClientesDelTurno(lista){
+// 'cerrados' (opcional) son los turnos cerrados contra los que comparar: al cerrar se usan los
+// recién leídos de la base, no los que esta pantalla tenía en memoria desde que se abrió.
+function unificarClientesDelTurno(lista, cerrados){
   try{
-    const oficiales = nombresOficialesDe(nombresDeCuentaCorriente());
+    const oficiales = nombresOficiales(cerrados);
     let cambios = 0;
     (Array.isArray(lista) ? lista : (cuentaCorriente||[])).forEach(r=>{
       if(!r || !r.cliente) return;
@@ -3014,10 +3289,13 @@ async function cerrarTurno(){
   try{
     document.getElementById('modal').innerHTML = `<div class="modal-overlay"><div class="modal" style="max-width:340px"><p style="margin:0;font-size:14px;color:#374151"><i class="ti ti-refresh"></i> Guardando el cierre…<br><span style="font-size:12px;color:#6b7280">No cierres esta ventana.</span></p></div></div>`;
     const Tn = T;
+    // Cierre por cambio de precio: el turno sigue en la planilla siguiente
+    const conCorte = _corteEnCurso===key;
     // Una carga hecha antes con el mismo cliente escrito de otra manera queda, en el turno cerrado,
     // con su nombre de siempre. Se arma sobre una COPIA: si el cierre no llega a guardarse, ni la
     // pantalla ni el borrador cambian (siguen siendo iguales entre sí).
-    const ccCierre = copia(cuentaCorriente);
+    const ccOriginal = copia(cuentaCorriente);
+    let ccCierre = copia(ccOriginal);
     unificarClientesDelTurno(ccCierre);
     const {porProducto, porTanque, totalCombustibles, totalPagos, diferencia} = calcularTotales();
     // Identifica ESTE cierre: si la respuesta se pierde y hay que reintentar, se reconoce como propio
@@ -3027,7 +3305,10 @@ async function cerrarTurno(){
       mediciones:copia(mediciones), precios:soloProductos(precios), pagos:copia(pagos), cuentaCorriente:ccCierre,
       porProducto, porTanque, totalCombustibles, totalPagos, diferencia, kerosene:!!kerosenoActivo, idCierre:id
     };
-    let previos = null, ajeno = null, r = null;
+    // La constancia del corte queda en el propio turno cerrado (y vuelve a quedar si el
+    // administrador reabre y cierra de nuevo la primera parte de un turno que tuvo corte)
+    if(conCorte || (Tn.partes && Tn.parte < Tn.partes)) turno.corte = true;
+    let previos = null, ajeno = null, posterior = null, r = null;
     // Una planilla vieja pudo haber sido cerrada desde otra pantalla y estar ya en un archivo mensual
     const actualNum = turnoActual().num;
     let noSeSabe = null;
@@ -3045,6 +3326,16 @@ async function cerrarTurno(){
         if(ya && ya.idCierre!==id){ ajeno = ya; return fbCancelar({ajeno:true}); }
         previos = {};
         Object.keys(cerrados).forEach(k=>{ if(k!==key) previos[k]=cerrados[k]; });
+        // Un corte no puede entrar si mientras tanto alguien cerró una planilla posterior
+        if(conCorte && !ya){
+          const n = Object.keys(previos).filter(k=>/^T\d+$/.test(k)).map(k=>Number(k.slice(1))).filter(x=>x>Tn.num).sort((a,b)=>a-b)[0];
+          if(n){ posterior = n; return fbCancelar({posterior:true}); }
+        }
+        // Los nombres de los clientes se comparan con lo que hay AHORA en la base (esta pantalla
+        // pudo haber quedado abierta horas, con una lista vieja en memoria)
+        ccCierre = copia(ccOriginal);
+        unificarClientesDelTurno(ccCierre, previos);
+        turno.cuentaCorriente = ccCierre;
         const nuevo = Object.assign({}, previos, {[key]:turno});
         // Si el documento quedaría demasiado cerca del tope de 1 MB, primero se archiva lo viejo
         if(bytesUtf8(JSON.stringify(nuevo)) > TOPE_DURO) return fbCancelar({grande:true});
@@ -3058,6 +3349,16 @@ async function cerrarTurno(){
     if(ajeno){
       await abrirPlanilla(Tn);
       toast(`Este turno ya fue cerrado por ${ajeno.cerradoPor}. Se recargó la pantalla.`,'error');
+      return;
+    }
+    if(posterior){
+      _corteEnCurso = null;
+      document.getElementById('modal').innerHTML = `
+        <div class="modal-overlay"><div class="modal" style="max-width:480px">
+          <h2 style="color:#A32D2D"><i class="ti ti-alert-triangle"></i> No se puede cortar esta planilla</h2>
+          <p style="text-align:left">Mientras tanto se cerró una planilla posterior (${pStr(posterior)}). Esta <strong>no se cerró</strong>: todo lo que cargaste sigue acá.<br><br>Cerrá este turno normalmente y avisale a Franco.</p>
+          <div class="modal-btns"><button class="btn btn-primary" onclick="document.getElementById('modal').innerHTML=''">Entendido</button></div>
+        </div></div>`;
       return;
     }
     if(!r.ok){
@@ -3096,12 +3397,24 @@ async function cerrarTurno(){
     });
     _huellaBorr[key] = null;
     document.getElementById('modal').innerHTML='';
-    toast('✓ Turno '+pStr(Tn.num)+' cerrado','success');
-    renderOperador();
-    pintarEstadoGuardado('nada');
     // Lo que sigue va por detrás: no frena ni puede hacer fallar el cierre
     const cerrados = r.datos, antes = previos;
     _tareasFondo = (async()=>{ if(antes) await respaldoDiario(antes); await archivarSiHaceFalta(cerrados); })().catch(e=>console.warn('tareas de fondo:', e));
+    if(conCorte){
+      // El turno cerrado ya lleva la marca del corte: desde acá la numeración lo cuenta. Se anota en
+      // el índice (si no se pudiera, se reintenta solo) y se abre la planilla que sigue, del mismo turno.
+      _corteEnCurso = null;
+      document.getElementById('modal').innerHTML = `<div class="modal-overlay"><div class="modal" style="max-width:360px"><p style="margin:0;font-size:14px;color:#374151"><i class="ti ti-refresh"></i> Planilla ${pStr(Tn.num)} cerrada. Abriendo la ${pStr(Tn.num+1)}…<br><span style="font-size:12px;color:#6b7280">No cierres esta ventana.</span></p></div></div>`;
+      absorberCortes(cerrados);
+      await Promise.race([anotarCortesEnBase(), dormir(8000)]);     // si tarda, sigue por detrás: el corte ya consta en el turno cerrado
+      const sigue = armarTurno(Tn.fk, Tn.ti);
+      const abrio = await abrirPlanilla(sigue);
+      if(abrio) toast(`✓ Planilla ${pStr(Tn.num)} cerrada por cambio de precio. Seguís en la ${pStr(sigue.num)}: cargá los precios nuevos.`,'success');
+      return;
+    }
+    toast('✓ Turno '+pStr(Tn.num)+' cerrado','success');
+    renderOperador();
+    pintarEstadoGuardado('nada');
   } finally { _cerrando = false; }
 }
 
@@ -3148,6 +3461,10 @@ async function renderAdmContent(){
   const miVuelta = ++_renderAdmN;
   const vigente = ()=> miVuelta===_renderAdmN;
   try{
+    // Los cortes por cambio de precio cambian qué número lleva cada turno: se traen antes de armar nada.
+    // (Si no se pudieran leer, sigue lo que ya se sabía; las marcas de los turnos cerrados completan.)
+    const rx = await cargarCortes();
+    if(rx.ok && rx.cambio && !_estadoDe) T = turnoActual();
     await _renderAdm(el, vigente);
     if(vigente()){ const av = avisoCapacidadHtml(); if(av) el.insertAdjacentHTML('afterbegin', av); }
   }catch(e){
@@ -3217,6 +3534,7 @@ async function _renderAdm(el, vigente){
     const cerrados = await cargarTurnosHistorico(admFk||T.fk, admFk||T.fk) || {};
     if(!vigente()) return;
     turnosCerrados = cerrados;
+    if(absorberCortes(cerrados)) T = turnoActual();
     if(!admFk) admFk = T.fk;
     const fk = admFk;
     const esHoy = fk===T.fk;
@@ -3239,8 +3557,9 @@ async function _renderAdm(el, vigente){
       const esActual = p.num === planillaActualReal;
       if(cerrado){ turnosCerradosDia++; totalVendidoDia+=Number(c.totalCombustibles)||0; litrosVendidosDia+=(Array.isArray(c.porProducto)?c.porProducto:[]).reduce((s,x)=>s+((x&&x.litros)||0),0); }
       let estadoHtml, valorHtml;
+      const esCorte = p.partes>1 && p.parte<p.partes;     // se cerró por cambio de precio: el turno siguió en la siguiente
       if(cerrado){
-        estadoHtml = `<span class="badge badge-out" style="background:#f3f4f6;color:#6b7280"><i class="ti ti-lock" style="font-size:9px"></i> cerrado</span>`;
+        estadoHtml = `<span class="badge badge-out" style="background:#f3f4f6;color:#6b7280"><i class="ti ti-lock" style="font-size:9px"></i> cerrado</span>` + (esCorte ? ` <span class="badge" style="background:#E6F1FB;color:#0C447C"><i class="ti ti-cut" style="font-size:9px"></i> cambio de precio</span>` : '');
         valorHtml = `<div style="font-size:17px;font-weight:700;margin:5px 0">$${(Number(c.totalCombustibles)||0).toLocaleString('es-AR',{maximumFractionDigits:0})}</div>`;
       } else if(esPasado){
         estadoHtml = `<span class="badge badge-out"><i class="ti ti-alert-triangle" style="font-size:9px"></i> sin informar</span>`;
@@ -3254,7 +3573,7 @@ async function _renderAdm(el, vigente){
       }
       return `<div class="turno-card">
         <div style="display:flex;align-items:center;justify-content:center;gap:5px;flex-wrap:wrap">
-          <span class="badge badge-${p.nombre}">${p.nombre}</span>
+          <span class="badge badge-${p.nombre}">${p.nombre}${etiquetaParte(p)}</span>
           <span style="font-size:10px;color:#9ca3af">${pStr(p.num)}</span>
         </div>
         <div style="margin-top:4px">${estadoHtml}</div>
@@ -3288,11 +3607,12 @@ async function _renderAdm(el, vigente){
     const papelera = await leerOError('papelera');
     if(!vigente()) return;
     turnosCerrados = cerrados; // así el PDF encuentra también los turnos archivados
+    if(absorberCortes(cerrados)) T = turnoActual();
     const lista = turnosValidos(cerrados).sort((a,b)=>b.planilla-a.planilla);
     const borrados = (papelera && Array.isArray(papelera.items)) ? papelera.items.filter(x=>x && x.turno && x.k) : [];
     el.innerHTML = renderReporteRango(cerrados) +
       `<div class="card"><div class="section-title" style="justify-content:space-between"><span><i class="ti ti-clock"></i> Turnos cerrados <span style="font-weight:400;color:#6b7280">— ${lista.length}</span></span><span style="display:flex;gap:6px;flex-wrap:wrap"><button class="btn btn-sm" onclick="verCapacidad()" title="Cuánto ocupa cada documento de la base y cuánto falta para el tope"><i class="ti ti-gauge"></i> Capacidad</button><button class="btn btn-sm" onclick="descargarRespaldo()" title="Baja un archivo con todos los turnos, para guardarlo fuera de la plataforma"><i class="ti ti-download"></i> Descargar respaldo</button></span></div><div class="table-wrap"><table><thead><tr><th>Planilla</th><th>Fecha</th><th>Turno</th><th>Cerró</th><th>Hora</th><th>Combustibles</th><th>Pagos</th><th>Diferencia</th><th></th></tr></thead><tbody>
-      ${lista.map(c=>`<tr><td>${pStr(c.planilla)}</td><td>${esc(c.fecha)}</td><td><span class="badge badge-${esc(c.turno)}">${esc(c.turno)}</span></td><td>${esc(c.cerradoPor)}</td><td>${esc(c.hora)}</td><td>$${c.totalCombustibles.toLocaleString('es-AR',{maximumFractionDigits:0})}</td><td>$${c.totalPagos.toLocaleString('es-AR',{maximumFractionDigits:0})}</td><td class="${c.diferencia<0?'diff-bad':'diff-ok'}">${c.diferencia<0?'-':c.diferencia>0?'+':''}$${Math.abs(c.diferencia).toLocaleString('es-AR',{maximumFractionDigits:0})}</td><td style="white-space:nowrap"><button class="btn btn-sm" onclick="imprimirTurno(${c.planilla})" title="Exportar PDF"><i class="ti ti-file-download"></i> PDF</button> <button class="btn btn-sm" style="color:#185FA5;border-color:#185FA5" onclick="editarTurnoCerrado('T${c.planilla}',${c.planilla})" title="Reabrir y editar"><i class="ti ti-pencil"></i> Editar</button> <button class="btn btn-sm" style="color:#A32D2D;border-color:#A32D2D" onclick="borrarTurno('T${c.planilla}',${c.planilla})" title="Borrar turno"><i class="ti ti-trash"></i></button></td></tr>`).join('') || '<tr><td colspan="9" style="text-align:center;color:#9ca3af">Sin turnos cerrados todavía</td></tr>'}
+      ${lista.map(c=>`<tr><td>${pStr(c.planilla)}</td><td>${esc(c.fecha)}</td><td><span class="badge badge-${esc(c.turno)}">${esc(c.turno)}</span>${c.corte===true?' <span class="badge" style="background:#E6F1FB;color:#0C447C" title="Se cerró por cambio de precio: el turno siguió en la planilla siguiente"><i class="ti ti-cut" style="font-size:9px"></i> corte</span>':''}</td><td>${esc(c.cerradoPor)}</td><td>${esc(c.hora)}</td><td>$${c.totalCombustibles.toLocaleString('es-AR',{maximumFractionDigits:0})}</td><td>$${c.totalPagos.toLocaleString('es-AR',{maximumFractionDigits:0})}</td><td class="${c.diferencia<0?'diff-bad':'diff-ok'}">${c.diferencia<0?'-':c.diferencia>0?'+':''}$${Math.abs(c.diferencia).toLocaleString('es-AR',{maximumFractionDigits:0})}</td><td style="white-space:nowrap"><button class="btn btn-sm" onclick="imprimirTurno(${c.planilla})" title="Exportar PDF"><i class="ti ti-file-download"></i> PDF</button> <button class="btn btn-sm" style="color:#185FA5;border-color:#185FA5" onclick="editarTurnoCerrado('T${c.planilla}',${c.planilla})" title="Reabrir y editar"><i class="ti ti-pencil"></i> Editar</button> <button class="btn btn-sm" style="color:#A32D2D;border-color:#A32D2D" onclick="borrarTurno('T${c.planilla}',${c.planilla})" title="Borrar turno"><i class="ti ti-trash"></i></button></td></tr>`).join('') || '<tr><td colspan="9" style="text-align:center;color:#9ca3af">Sin turnos cerrados todavía</td></tr>'}
     </tbody></table></div></div>` +
       (borrados.length ? `<div class="card" style="margin-top:1rem"><div class="section-title"><i class="ti ti-trash"></i> Papelera <span style="font-weight:400;color:#6b7280">— últimos turnos borrados (se pueden recuperar)</span></div><div class="table-wrap"><table><thead><tr><th>Planilla</th><th>Fecha</th><th>Turno</th><th>Cerró</th><th>Combustibles</th><th>Borrado</th><th></th></tr></thead><tbody>
       ${borrados.map((x,i)=>`<tr><td>${pStr(x.turno.planilla)}</td><td>${esc(x.turno.fecha||'—')}</td><td>${esc(x.turno.turno||'—')}</td><td>${esc(x.turno.cerradoPor||'—')}</td><td>$${(Number(x.turno.totalCombustibles)||0).toLocaleString('es-AR',{maximumFractionDigits:0})}</td><td style="font-size:12px;color:#6b7280">${esc(x.cuando||'')} · ${esc(x.por||'')}</td><td style="text-align:right"><button class="btn btn-sm" onclick="restaurarDePapelera('${esc(x.k)}','${esc(x.cuando||'')}')"><i class="ti ti-arrow-back-up"></i> Recuperar</button></td></tr>`).join('')}
@@ -3301,6 +3621,7 @@ async function _renderAdm(el, vigente){
     const cerrados = await cargarTurnosHistorico() || {};
     if(!vigente()) return;
     turnosCerrados = cerrados;
+    if(absorberCortes(cerrados)) T = turnoActual();
     if(!window._cargarFk) window._cargarFk = T.fk;
     const fk = window._cargarFk;
     const FK_CARGA_MIN = '2026-07-10';
@@ -3314,18 +3635,18 @@ async function _renderAdm(el, vigente){
       let estado, accion;
       if(c){
         estado = `<span class="badge badge-out" style="background:#f3f4f6;color:#6b7280"><i class="ti ti-lock" style="font-size:9px"></i> cerrada por ${esc(c.cerradoPor)}</span>`;
-        accion = `<button class="btn btn-sm" onclick="abrirPlanillaAdmin('${fk}',${p.ti})"><i class="ti ti-eye"></i> Abrir (ver / reabrir)</button>`;
+        accion = `<button class="btn btn-sm" onclick="abrirPlanillaAdmin('${fk}',${p.ti},${p.num})"><i class="ti ti-eye"></i> Abrir (ver / reabrir)</button>`;
       } else if(esFuturo){
         estado = `<span class="badge" style="color:#9ca3af;background:#f3f4f6">○ no iniciada</span>`;
         accion = `<span style="font-size:12px;color:#d1d5db">—</span>`;
       } else if(p.num === numActual){
         estado = `<span class="badge badge-ok">● en curso</span>`;
-        accion = `<button class="btn btn-sm btn-primary" onclick="abrirPlanillaAdmin('${fk}',${p.ti})"><i class="ti ti-pencil"></i> Abrir y editar</button>`;
+        accion = `<button class="btn btn-sm btn-primary" onclick="abrirPlanillaAdmin('${fk}',${p.ti},${p.num})"><i class="ti ti-pencil"></i> Abrir y editar</button>`;
       } else {
         estado = `<span class="badge badge-out"><i class="ti ti-alert-triangle" style="font-size:9px"></i> sin informar</span>`;
-        accion = `<button class="btn btn-sm btn-primary" onclick="abrirPlanillaAdmin('${fk}',${p.ti})"><i class="ti ti-pencil-plus"></i> Cargar planilla</button>`;
+        accion = `<button class="btn btn-sm btn-primary" onclick="abrirPlanillaAdmin('${fk}',${p.ti},${p.num})"><i class="ti ti-pencil-plus"></i> Cargar planilla</button>`;
       }
-      return `<tr><td>${pStr(p.num)}</td><td><span class="badge badge-${p.nombre}">${p.nombre}</span></td><td>${estado}</td><td style="text-align:right">${accion}</td></tr>`;
+      return `<tr><td>${pStr(p.num)}</td><td><span class="badge badge-${p.nombre}">${p.nombre}${etiquetaParte(p)}</span>${(p.partes>1 && p.parte<p.partes)?' <span class="badge" style="background:#E6F1FB;color:#0C447C"><i class="ti ti-cut" style="font-size:9px"></i> cambio de precio</span>':''}</td><td>${estado}</td><td style="text-align:right">${accion}</td></tr>`;
     }).join('');
     const day = new Date(fk+'T12:00:00');
     const prev = new Date(day); prev.setDate(prev.getDate()-1);
@@ -3663,7 +3984,7 @@ function imprimirTurno(numPlanilla){
       @media print{.no-print{display:none}}
     </style></head><body>
     <h1>⛽ Combustibles Cierre — Planilla ${pStr(numPlanilla)}</h1>
-    <div class="meta">Turno <strong>${esc(c.turno)}</strong> · ${esc(c.fecha)} · Cerró: <strong>${esc(c.cerradoPor)}</strong> a las ${esc(c.hora)}</div>
+    <div class="meta">Turno <strong>${esc(c.turno)}</strong> · ${esc(c.fecha)} · Cerró: <strong>${esc(c.cerradoPor)}</strong> a las ${esc(c.hora)}${c.corte===true?` · <strong>Cerrada por cambio de precio</strong> (el turno siguió en la planilla ${pStr(numPlanilla+1)})`:''}</div>
     <h2>Lectura de surtidores — Aforadores mecánicos</h2>
     <table><thead><tr><th>Surtidor</th><th>Cara</th><th>Pico</th><th>Producto</th><th>Inicial</th><th>Final</th><th>Litros</th></tr></thead><tbody>${filasMediciones}</tbody></table>
     <h2>Totales por tanque</h2>
@@ -3986,7 +4307,8 @@ async function confirmarEditarTurno(k){
   const ok = await confirmarReabrir(k, true);
   if(!ok){ renderAdmContent(); return; }
   if(fk && ti!=null){
-    await abrirPlanillaAdmin(fk, ti);
+    // Con su número: si ese turno tuvo un corte por cambio de precio, hay dos planillas con la misma fecha y turno
+    await abrirPlanillaAdmin(fk, ti, /^T\d+$/.test(String(k)) ? Number(String(k).slice(1)) : undefined);
   } else {
     toast('Turno reabierto — abrilo desde "Cargar turno" para editarlo','success');
     renderAdmContent();
