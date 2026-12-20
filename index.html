@@ -472,6 +472,7 @@ async function fbGuardar(docName, data, base){
       <button class="tab" onclick="showAdm('turnos',this)"><i class="ti ti-history"></i> Turnos cerrados</button>
       <button class="tab" onclick="showAdm('cargar',this)"><i class="ti ti-pencil-plus"></i> Cargar turno</button>
       <button class="tab" onclick="showAdm('ctacte',this)"><i class="ti ti-wallet"></i> Cta. Corriente</button>
+      <button class="tab" onclick="showAdm('sobres',this)"><i class="ti ti-mail"></i> Sobres</button>
       <button class="tab" onclick="showAdm('litros',this)"><i class="ti ti-droplet"></i> Litros</button>
       <button class="tab" onclick="showAdm('usuarios',this)"><i class="ti ti-users"></i> Usuarios</button>
     </div>
@@ -494,7 +495,7 @@ const TURNOS=['mañana','tarde','noche'];
 
 // Versión de la plataforma. Se sube en CADA publicación: así una pantalla que quedó abierta
 // se entera de que hay una versión nueva y se actualiza sola (ver buscarActualizacion).
-const APP_VERSION = '2026.12.20.1';
+const APP_VERSION = '2026.12.20.2';
 // Identifica a ESTA pantalla (esta pestaña, desde que se abrió) entre todas las que estén usando la plataforma
 const SESION = Math.random().toString(36).slice(2) + Date.now().toString(36);
 
@@ -3800,6 +3801,22 @@ async function _renderAdm(el, vigente){
       </tbody></table></div>
       <p style="font-size:12px;color:#9ca3af;margin-top:8px">Solo se computan turnos cerrados. Los días sin ningún cierre no aparecen.</p>
     </div>`;
+  } else if(admSection==='sobres'){
+    if(!sbDesde || !sbHasta) sobresSemana(-1, true);      // por defecto, la semana pasada (el buzón se abre los lunes)
+    const rango = rangoSobres();
+    if(rango.alReves){ _sobresVista = null; el.innerHTML = sobresControlesHtml(rango) + `<div class="alert alert-warning" id="sb-al-reves"><i class="ti ti-alert-triangle"></i> Revisá las fechas: el "Desde" quedó después del "Hasta".</div>`; return; }
+    // Los turnos cerrados del rango y las planillas abiertas (lo que el turno en curso ya cargó).
+    // Si algo no se puede leer, no queda un resumen viejo listo para imprimir.
+    let cerrados, borradores;
+    try{
+      cerrados = await cargarTurnosHistorico(rango.desde, rango.hasta) || {};
+      borradores = await leerOError('draftActual');
+    }catch(e){ if(vigente()) _sobresVista = null; throw e; }
+    if(!vigente()) return;
+    if(absorberCortes(cerrados)) T = turnoActual();        // un corte por cambio de precio cambia los números de ese día
+    const v = resumenSobres(cerrados, borradores, rango);
+    _sobresVista = v;
+    el.innerHTML = sobresControlesHtml(rango) + sobresHtml(v);
   } else if(admSection==='usuarios'){
     const [b, passesData] = await Promise.all([ leerOError('bloqueados'), leerOError('passes', FB_BASE_NOCHERO) ]);
     if(!vigente()) return;
@@ -4177,6 +4194,276 @@ function renderReporteRango(cerrados){
     <button class="btn btn-primary" onclick="generarReporte()"><i class="ti ti-search"></i> Generar reporte</button>
   </div>
   ${resultHtml}`;
+}
+
+// ═══ Resumen de sobres ═══
+// El efectivo de cada turno va en sobres al buzón, y el buzón se abre cada tanto (en general los
+// lunes) con todos los sobres mezclados. Este resumen los lista en el orden en que hay que
+// acomodarlos —día, turno, número de sobre— con el importe que declaró el empleado, para
+// controlarlos contra el papel y contar lo que trae cada uno (pedido de Pablo, 20/12/2026).
+// No guarda nada: solo lee.
+//  · Un sobre es una casilla "Sobre N" de la planilla con importe mayor que cero. El 0 que se
+//    carga cuando no hubo efectivo no es un sobre.
+//  · El total cuenta los sobres de los turnos CERRADOS. La planilla que sigue abierta muestra lo
+//    que tiene cargado hasta ese momento (el sobre que ya fue al buzón), aparte y sin sumar: hasta
+//    que el turno cierre, puede cambiar.
+//  · Desde SOBRES_CONTROL_DESDE la plataforma se usa de corrido: un turno pasado que no figura
+//    cerrado se marca "sin informar". Antes de esa fecha solo hay turnos de práctica sueltos, y
+//    los que faltan no se listan.
+const SOBRES_CONTROL_DESDE = '2026-12-15';
+const DIAS_SEMANA = ['domingo','lunes','martes','miércoles','jueves','viernes','sábado'];
+let sbDesde=null, sbHasta=null, sbTurnoDesde=0, sbTurnoHasta=2;
+let _sobresVista = null;        // el último resumen que se mostró: es lo que se imprime
+
+function diaSemana(fk){ return DIAS_SEMANA[new Date(fk+'T12:00:00').getDay()] || ''; }
+function fkValida(s){ return typeof s==='string' && /^\d{4}-\d{2}-\d{2}$/.test(s) && !isNaN(new Date(s+'T12:00:00').getTime()); }
+// El lunes de la semana a la que pertenece fk
+function lunesDe(fk){ return fkMasDias(fk, -((new Date(fk+'T12:00:00').getDay()+6)%7)); }
+// "Hoy" para este resumen es el día del calendario: la noche en curso pertenece al día anterior,
+// pero el que abre el buzón un lunes a las 6:30 está parado en lunes.
+function hoySobres(){ return ahoraAR().fk; }
+// Elige una semana entera, de lunes (mañana) a domingo (noche).
+// cuantas: 0 = la que corre, -1 = la pasada. (rangoSobres recorta lo que se pase de hoy.)
+function sobresSemana(cuantas, sinPintar){
+  const lunes = fkMasDias(lunesDe(hoySobres()), 7*cuantas);
+  sbDesde = lunes;                 sbTurnoDesde = 0;
+  sbHasta = fkMasDias(lunes, 6);   sbTurnoHasta = 2;
+  if(!sinPintar) renderAdmContent();
+}
+// El rango elegido, ya saneado: fechas válidas, no antes del arranque de la numeración ni después
+// de hoy. alReves = el "Desde" quedó después del "Hasta".
+function rangoSobres(){
+  const hoy = hoySobres();
+  let desde = fkValida(sbDesde) ? sbDesde : hoy, hasta = fkValida(sbHasta) ? sbHasta : hoy;
+  if(desde < FK_INICIO) desde = FK_INICIO;
+  if(hasta > hoy) hasta = hoy;
+  const ti = (x, porDefecto)=> (x===0 || x===1 || x===2) ? x : porDefecto;
+  const tiDesde = ti(sbTurnoDesde, 0), tiHasta = ti(sbTurnoHasta, 2);
+  return {desde, tiDesde, hasta, tiHasta, alReves: desde > hasta || (desde===hasta && tiDesde > tiHasta)};
+}
+// Los sobres de una planilla, en orden: [{n, importe}]. Solo los que llevan plata.
+function sobresDe(pagos){
+  const lista = (pagos && Array.isArray(pagos.sobres)) ? pagos.sobres : [];
+  const r = [];
+  lista.forEach((v, i)=>{ const x = Number(v); if(v!=null && isFinite(x) && x > 0) r.push({n:i+1, importe:x}); });
+  return r;
+}
+// Arma el resumen: una entrada por planilla del rango, en orden de día, turno y número.
+//   cerrados   = los turnos cerrados (tal como vienen de la base)
+//   borradores = el documento de planillas abiertas ({T19757:{user, pagos, …}})
+function resumenSobres(cerrados, borradores, rango){
+  const {desde, tiDesde, hasta, tiHasta} = rango;
+  const validos = turnosValidos(cerrados);
+  const porNum = {};
+  validos.forEach(c=>{ porNum[c.planilla] = c; });
+  const enRango = (fk, ti)=> fk >= desde && fk <= hasta && !(fk===desde && ti < tiDesde) && !(fk===hasta && ti > tiHasta);
+  const numActual = turnoActual().num;
+  const abiertas = (borradores && typeof borradores==='object' && !Array.isArray(borradores)) ? borradores : {};
+  const suma = (l)=> l.reduce((s,x)=>s+x.importe, 0);
+  const planillas = [], listadas = {};
+  const deCerrado = (c, base)=>{
+    const efectivo = Number(c.pagos.efectivo)||0, sobres = sobresDe(c.pagos), enSobres = suma(sobres);
+    return Object.assign(base, {estado:'cerrado', cerradoPor:c.cerradoPor, hora:c.hora, efectivo, sobres, enSobres,
+      sinDetalle: !sobres.length && efectivo > 0,                                   // turno viejo: hay efectivo, pero no la lista de sobres
+      noSuma: sobres.length > 0 && Math.round(enSobres) !== Math.round(efectivo)}); // no debería pasar: se avisa
+  };
+  for(let fk=desde, vueltas=0; fk <= hasta && vueltas < 4000; fk=fkMasDias(fk, 1), vueltas++){
+    planillasDia(fk).forEach(p=>{
+      if(!enRango(fk, p.ti)) return;
+      if(p.num===null){ if(p.sinActividad) planillas.push({fk, ti:p.ti, nombre:p.nombre, num:null, estado:'sinActividad', sobres:[], enSobres:0}); return; }
+      const base = {fk, ti:p.ti, nombre:p.nombre, num:p.num, parte:p.parte, partes:p.partes};
+      const c = porNum[p.num];
+      if(c){ listadas[p.num] = true; planillas.push(deCerrado(c, base)); return; }
+      const b = abiertas['T'+p.num];
+      const hayBorrador = !!b && typeof b==='object';
+      const sobres = hayBorrador ? sobresDe(b.pagos) : [];
+      let estado;
+      if(p.num < numActual) estado = 'sinInformar';
+      else if(p.num === numActual || hayBorrador) estado = 'enCurso';
+      else return;                                                                  // todavía no empezó: no hay nada que listar
+      if(estado==='sinInformar' && fk < SOBRES_CONTROL_DESDE && !sobres.length) return;   // antes del uso de corrido no se marca lo que falta
+      planillas.push(Object.assign(base, {estado, sobres, enSobres:suma(sobres), user: hayBorrador ? String(b.user||'') : ''}));
+    });
+  }
+  // Un turno cerrado cuya fecha cae en el rango pero con un número que no es el que le toca por
+  // calendario (no debería pasar): no se esconde, se lista con la marca.
+  validos.forEach(c=>{
+    if(listadas[c.planilla]) return;
+    const fk = c.fk || fechaAFk(c.fecha), ti = tiFromNombre(c.turno);
+    if(!fkValida(fk) || !enRango(fk, ti)) return;
+    planillas.push(deCerrado(c, {fk, ti, nombre:TURNOS[ti], num:c.planilla, fueraDeLugar:true}));
+  });
+  planillas.sort((a,b)=> a.fk < b.fk ? -1 : a.fk > b.fk ? 1 : (a.ti - b.ti) || ((a.num||0) - (b.num||0)));
+  const tot = {sobres:0, importe:0, abiertos:0, importeAbiertos:0, cerradas:0, enCurso:0, sinInformar:0, sinDetalle:0, importeSinDetalle:0, noSuman:0};
+  const dias = [];
+  planillas.forEach(p=>{
+    let d = dias[dias.length-1];
+    if(!d || d.fk !== p.fk){ d = {fk:p.fk, planillas:[], sobres:0, importe:0, abiertos:0, importeAbiertos:0}; dias.push(d); }
+    d.planillas.push(p);
+    if(p.estado==='cerrado'){
+      tot.cerradas++; tot.sobres += p.sobres.length; tot.importe += p.enSobres; d.sobres += p.sobres.length; d.importe += p.enSobres;
+      if(p.sinDetalle){ tot.sinDetalle++; tot.importeSinDetalle += p.efectivo; }
+      if(p.noSuma) tot.noSuman++;
+    } else if(p.estado==='enCurso' || p.estado==='sinInformar'){
+      if(p.estado==='enCurso') tot.enCurso++; else tot.sinInformar++;
+      tot.abiertos += p.sobres.length; tot.importeAbiertos += p.enSobres; d.abiertos += p.sobres.length; d.importeAbiertos += p.enSobres;
+    }
+  });
+  return {rango, planillas, dias, tot};
+}
+function sbPesos(n){ return '$'+(Number(n)||0).toLocaleString('es-AR',{maximumFractionDigits:0}); }
+function sbCuantos(n){ return n.toLocaleString('es-AR')+(n===1 ? ' sobre' : ' sobres'); }
+function sbDiaLargo(fk){ const d = diaSemana(fk); return d.charAt(0).toUpperCase()+d.slice(1)+' '+fkDisplay(fk); }
+function sbDiaCorto(fk){ const p = fk.split('-'); return diaSemana(fk).slice(0,3)+' '+parseInt(p[2])+'/'+parseInt(p[1]); }
+function sbRangoTexto(r){ return `${sbDiaLargo(r.desde).toLowerCase()} (${TURNOS[r.tiDesde]}) al ${sbDiaLargo(r.hasta).toLowerCase()} (${TURNOS[r.tiHasta]})`; }
+// "martes 15/12 noche (#19743)"
+function sbNombrePlanilla(p){ return `${sbDiaCorto(p.fk)} ${p.nombre}${etiquetaParte(p)} (${pStr(p.num)})`; }
+
+function sobresControlesHtml(r){
+  const hoy = hoySobres();
+  const fecha = (id, valor, variable)=> `<input type="date" id="${id}" value="${valor}" min="${FK_INICIO}" max="${hoy}" onchange="if(this.value)${variable}=this.value;renderAdmContent()" style="width:auto;margin:0;padding:6px 8px;font-size:13px">`;
+  const turno = (id, valor, variable)=> `<select id="${id}" onchange="${variable}=parseInt(this.value)||0;renderAdmContent()" style="width:auto;margin:0;padding:6px 8px;font-size:13px">${TURNOS.map((t,i)=>`<option value="${i}" ${i===valor?'selected':''}>${t}</option>`).join('')}</select>`;
+  return `<div class="card" style="margin-bottom:1rem">
+    <div class="section-title"><i class="ti ti-mail"></i> Sobres de efectivo <span style="font-weight:400;color:#6b7280">— para ordenar y controlar lo que se retira del buzón</span></div>
+    <p style="font-size:13px;color:#6b7280;margin-bottom:12px;line-height:1.5">Cada sobre que declararon los empleados, en orden de día, turno y número. Elegí desde qué turno y hasta qué turno se retiraron los sobres, e imprimí la hoja para tildar cada uno y anotar lo contado.</p>
+    <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:flex-end">
+      <div><label style="font-size:11px;color:#6b7280;display:block;margin:0 0 3px">Desde</label><div style="display:flex;gap:6px">${fecha('sb-desde', r.desde, 'sbDesde')}${turno('sb-turno-desde', r.tiDesde, 'sbTurnoDesde')}</div></div>
+      <div><label style="font-size:11px;color:#6b7280;display:block;margin:0 0 3px">Hasta</label><div style="display:flex;gap:6px">${fecha('sb-hasta', r.hasta, 'sbHasta')}${turno('sb-turno-hasta', r.tiHasta, 'sbTurnoHasta')}</div></div>
+      <button class="btn btn-sm" id="sb-semana-pasada" onclick="sobresSemana(-1)" title="De lunes a domingo de la semana pasada"><i class="ti ti-calendar-week"></i> Semana pasada</button>
+      <button class="btn btn-sm" id="sb-esta-semana" onclick="sobresSemana(0)" title="Desde el lunes de esta semana hasta hoy"><i class="ti ti-calendar"></i> Esta semana</button>
+      <button class="btn btn-sm" onclick="renderAdmContent()" title="Volver a leer los turnos"><i class="ti ti-refresh"></i> Actualizar</button>
+    </div>
+  </div>`;
+}
+// Las filas de una planilla en la tabla de la pantalla
+function sobresFilasHtml(p){
+  const turno = `<span class="badge badge-${p.nombre}">${p.nombre}${etiquetaParte(p)}</span>`;
+  if(p.estado==='sinActividad') return `<tr data-estado="sinActividad"><td>${turno}</td><td>—</td><td colspan="4" style="color:#6b7280"><i class="ti ti-moon"></i> sin actividad (guardia policial): esa noche no lleva planilla ni sobres</td></tr>`;
+  const planilla = `${pStr(p.num)}${p.fueraDeLugar ? ' <span class="badge badge-out" title="El número de esta planilla no es el que le toca a ese día y turno">revisar número</span>' : ''}${(p.partes>1 && p.parte<p.partes) ? ' <span class="badge" style="background:#E6F1FB;color:#0C447C"><i class="ti ti-cut" style="font-size:9px"></i> cambio de precio</span>' : ''}`;
+  const gris = 'color:#6b7280';
+  let quien, lineas, total;
+  if(p.estado==='cerrado'){
+    quien = `${esc(p.cerradoPor)}${p.hora ? ` <span style="${gris}">· ${esc(p.hora)}</span>` : ''}`;
+    if(p.sobres.length) lineas = p.sobres.map(s=>`<td data-sobre="${s.n}" style="text-align:center;font-weight:600">Sobre ${s.n}</td><td style="text-align:right">${sbPesos(s.importe)}</td>`);
+    else if(p.sinDetalle) lineas = [`<td style="text-align:center;${gris}">sin detalle de sobres</td><td style="text-align:right">${sbPesos(p.efectivo)}</td>`];
+    else lineas = [`<td colspan="2" style="text-align:center;${gris}">sin efectivo: no lleva sobre</td>`];
+    total = `<strong>${sbPesos(p.efectivo)}</strong>${p.sobres.length ? `<div style="font-size:11px;${gris}">${sbCuantos(p.sobres.length)}</div>` : ''}${p.noSuma ? `<div style="font-size:11px;color:#A32D2D;font-weight:600">los sobres suman ${sbPesos(p.enSobres)}</div>` : ''}`;
+  } else {
+    const sinInformar = p.estado==='sinInformar';
+    quien = p.user ? `<span style="${gris}">${esc(p.user)}</span>` : '—';
+    const aviso = sinInformar ? `<td colspan="2" style="text-align:center;color:#A32D2D;font-weight:500"><i class="ti ti-alert-triangle"></i> sin informar: falta cerrar este turno</td>`
+                              : `<td colspan="2" style="text-align:center;${gris}">todavía sin sobres cargados</td>`;
+    lineas = p.sobres.map(s=>`<td data-sobre="${s.n}" style="text-align:center;${gris}">Sobre ${s.n}</td><td style="text-align:right;${gris}">${sbPesos(s.importe)} <span style="font-size:11px">hasta ahora</span></td>`);
+    if(sinInformar || !lineas.length) lineas.unshift(aviso);
+    total = sinInformar ? `<span class="badge badge-out">sin informar</span>` : `<span class="badge badge-ok">● en curso</span>`;
+  }
+  const n = lineas.length;
+  return lineas.map((l, i)=> `<tr data-planilla="${p.num}" data-estado="${p.estado}">` +
+    (i===0 ? `<td rowspan="${n}">${turno}</td><td rowspan="${n}">${planilla}</td><td rowspan="${n}">${quien}</td>` : '') + l +
+    (i===0 ? `<td rowspan="${n}" style="text-align:right">${total}</td>` : '') + `</tr>`).join('');
+}
+function sobresHtml(v){
+  const t = v.tot;
+  const pendientes = v.planillas.filter(p=>p.estado==='sinInformar');
+  const esperadas = t.cerradas + t.sinInformar + t.enCurso;
+  let avisos = '';
+  if(pendientes.length) avisos += `<div class="alert alert-danger" id="sb-aviso-sin-informar" style="align-items:flex-start"><i class="ti ti-alert-triangle" style="margin-top:2px"></i><span><strong>${pendientes.length===1 ? 'Falta cerrar 1 turno' : 'Falta cerrar '+pendientes.length+' turnos'} en la plataforma:</strong> ${pendientes.map(sbNombrePlanilla).join(', ')}. Sus sobres no están en el total: controlalos con la planilla de papel.</span></div>`;
+  if(t.abiertos) avisos += `<div class="alert alert-info" id="sb-aviso-abiertos" style="align-items:flex-start"><i class="ti ti-info-circle" style="margin-top:2px"></i><span>Además hay <strong>${sbCuantos(t.abiertos)}</strong> (${sbPesos(t.importeAbiertos)}) en planillas que todavía no se cerraron. Figuran en gris y <strong>no suman al total</strong>: hasta que el turno cierre, pueden cambiar.</span></div>`;
+  if(t.noSuman) avisos += `<div class="alert alert-danger" id="sb-aviso-no-suma" style="align-items:flex-start"><i class="ti ti-alert-triangle" style="margin-top:2px"></i><span><strong>Los sobres no suman el efectivo de la planilla</strong> en ${v.planillas.filter(p=>p.noSuma).map(p=>`${sbNombrePlanilla(p)}: sobres ${sbPesos(p.enSobres)}, efectivo ${sbPesos(p.efectivo)}`).join('; ')}.</span></div>`;
+  if(t.sinDetalle) avisos += `<div class="alert alert-warning" id="sb-aviso-sin-detalle" style="align-items:flex-start"><i class="ti ti-info-circle" style="margin-top:2px"></i><span>${t.sinDetalle===1 ? 'Hay 1 turno' : 'Hay '+t.sinDetalle+' turnos'} con efectivo declarado (${sbPesos(t.importeSinDetalle)}) pero sin el detalle de sobres. Ese importe no está en el total de sobres.</span></div>`;
+  const filas = v.dias.map(d=>{
+    const resumenDia = d.sobres ? `${sbCuantos(d.sobres)} · ${sbPesos(d.importe)}` + (d.abiertos ? ` <span style="font-weight:400">+ ${sbCuantos(d.abiertos)} sin cerrar</span>` : '')
+                     : d.abiertos ? `${sbCuantos(d.abiertos)} sin cerrar` : 'sin sobres declarados';
+    return `<tr class="sb-dia" data-dia="${d.fk}"><td colspan="6" style="background:#EFF3F8;color:#0C447C;font-weight:700;border-top:2px solid #185FA5">${sbDiaLargo(d.fk)} <span style="font-weight:500;color:#4b5563">— ${resumenDia}</span></td></tr>` + d.planillas.map(sobresFilasHtml).join('');
+  }).join('');
+  const hayAlgo = v.planillas.length > 0;
+  return `<div class="metrics" id="sb-metricas">
+      <div class="metric"><div class="metric-val" id="sb-cantidad">${t.sobres.toLocaleString('es-AR')}</div><div class="metric-lbl">Sobres de turnos cerrados</div></div>
+      <div class="metric"><div class="metric-val" id="sb-importe">${sbPesos(t.importe)}</div><div class="metric-lbl">Efectivo declarado en esos sobres</div></div>
+      <div class="metric"><div class="metric-val" id="sb-turnos">${t.cerradas}<span style="font-size:14px;color:#9ca3af">/${esperadas}</span></div><div class="metric-lbl">Planillas cerradas</div></div>
+    </div>
+    ${avisos}
+    <div class="card">
+      <div class="section-title" style="justify-content:space-between;flex-wrap:wrap"><span><i class="ti ti-list-numbers"></i> Sobres del ${sbRangoTexto(v.rango)}</span>
+        <button class="btn btn-sm btn-primary" id="sb-imprimir" onclick="imprimirSobres()" ${hayAlgo?'':'disabled'}><i class="ti ti-printer"></i> Imprimir hoja de control</button></div>
+      <div class="table-wrap"><table id="tabla-sobres"><thead><tr><th>Turno</th><th>Planilla</th><th>Cerró</th><th style="text-align:center">Sobre</th><th style="text-align:right">Declarado</th><th style="text-align:right">Efectivo del turno</th></tr></thead><tbody>
+      ${filas || '<tr><td colspan="6" style="text-align:center;color:#9ca3af;padding:1.5rem">No hay turnos cargados en ese rango</td></tr>'}
+      ${hayAlgo ? `<tr id="sb-total"><td colspan="3" style="font-weight:800;background:#f9fafb">TOTAL DE TURNOS CERRADOS</td><td style="text-align:center;font-weight:800;background:#f9fafb">${sbCuantos(t.sobres)}</td><td style="text-align:right;font-weight:800;background:#f9fafb">${sbPesos(t.importe)}</td><td style="background:#f9fafb"></td></tr>` : ''}
+      </tbody></table></div>
+      <p style="font-size:12px;color:#9ca3af;margin-top:8px">Sale de lo que cada empleado cargó en "Sobres de efectivo" al cerrar su planilla. Los turnos sin efectivo no llevan sobre.</p>
+    </div>`;
+}
+// La hoja para imprimir: una fila por sobre, con lugar para anotar lo contado y tildar.
+function sobresHojaHtml(v, impresoPor){
+  const t = v.tot, r = v.rango;
+  const ahora = ahoraAR();
+  const filas = v.dias.map(d=>{
+    const cab = `<tr class="dia"><td colspan="8">${sbDiaLargo(d.fk)}${d.sobres ? ` — ${sbCuantos(d.sobres)} · ${sbPesos(d.importe)}` : ''}</td></tr>`;
+    return cab + d.planillas.map(p=>{
+      const ini = `<td>${sbDiaCorto(p.fk)}</td><td>${p.nombre}${etiquetaParte(p)}</td><td>${p.num ? pStr(p.num) : '—'}</td>`;
+      if(p.estado==='sinActividad') return `<tr>${ini}<td colspan="5" class="gris">sin actividad (guardia policial): no lleva sobres</td></tr>`;
+      const quien = p.estado==='cerrado' ? esc(p.cerradoPor) : (p.user ? esc(p.user) : '—');
+      const caja = `<td class="caja"></td><td class="ok"></td>`;
+      let filasP = [];
+      if(p.estado==='cerrado'){
+        if(p.sobres.length) filasP = p.sobres.map(s=>`<tr>${ini}<td>${quien}</td><td class="c">Sobre ${s.n}</td><td class="num">${sbPesos(s.importe)}</td>${caja}</tr>`);
+        else if(p.sinDetalle) filasP = [`<tr>${ini}<td>${quien}</td><td class="c gris">sin detalle</td><td class="num">${sbPesos(p.efectivo)}</td>${caja}</tr>`];
+        else filasP = [`<tr>${ini}<td>${quien}</td><td colspan="4" class="gris">sin efectivo: no lleva sobre</td></tr>`];
+        if(p.noSuma) filasP.push(`<tr>${ini}<td colspan="5"><strong>Atención:</strong> los sobres suman ${sbPesos(p.enSobres)} y la planilla declara ${sbPesos(p.efectivo)} de efectivo</td></tr>`);
+      } else {
+        const sinInformar = p.estado==='sinInformar';
+        if(sinInformar || !p.sobres.length) filasP.push(`<tr>${ini}<td>${quien}</td><td colspan="2" class="gris">${sinInformar ? '<strong>SIN INFORMAR</strong>: controlar con el papel' : 'en curso: sin sobres cargados'}</td>${caja}</tr>`);
+        p.sobres.forEach(s=> filasP.push(`<tr>${ini}<td>${quien}</td><td class="c gris">Sobre ${s.n} *</td><td class="num gris">${sbPesos(s.importe)}</td>${caja}</tr>`));
+      }
+      return filasP.join('');
+    }).join('');
+  }).join('');
+  const notas = [];
+  if(t.abiertos) notas.push(`* ${sbCuantos(t.abiertos)} (${sbPesos(t.importeAbiertos)}) de planillas que todavía no se cerraron: es lo cargado hasta el momento de imprimir, no está en el total y puede cambiar.`);
+  if(t.sinInformar) notas.push(`${t.sinInformar===1 ? 'Falta cerrar 1 turno' : 'Faltan cerrar '+t.sinInformar+' turnos'} en la plataforma: sus sobres no están en el total.`);
+  if(t.sinDetalle) notas.push(`${sbPesos(t.importeSinDetalle)} de efectivo declarado sin detalle de sobres no está en el total.`);
+  return `<html><head><meta charset="utf-8"><title>Control de sobres — ${fkDisplay(r.desde).replace(/\//g,'-')} al ${fkDisplay(r.hasta).replace(/\//g,'-')}</title>
+    <style>
+      body{font-family:Arial,sans-serif;padding:20px;color:#1a1a1a;font-size:12px}
+      h1{font-size:17px;margin-bottom:3px}
+      .meta{color:#444;margin-bottom:10px;line-height:1.5}
+      table{width:100%;border-collapse:collapse;margin-bottom:10px}
+      thead{display:table-header-group}
+      tr{page-break-inside:avoid}
+      th,td{border:1px solid #999;padding:3px 7px;font-size:12px}
+      th{background:#f3f4f6;text-align:left}
+      .dia td{background:#e8eef6;font-weight:700}
+      .tot td{background:#f3f4f6;font-weight:700}
+      .num{text-align:right;white-space:nowrap;width:110px}
+      .c{text-align:center;white-space:nowrap;width:76px}
+      .caja{width:130px}
+      .ok{width:36px;text-align:center}
+      .gris{color:#555}
+      .nota{color:#444;font-size:11px;margin-bottom:4px}
+      .firma{margin-top:26px;font-size:12px}
+      @page{size:A4;margin:12mm 10mm}
+      @media print{.no-print{display:none} body{padding:0}}
+    </style></head><body>
+    <h1>⛽ Combustibles Cierre — Control de sobres</h1>
+    <div class="meta">Del <strong>${sbRangoTexto(r)}</strong><br><strong>${sbCuantos(t.sobres)}</strong> de turnos cerrados · <strong>${sbPesos(t.importe)}</strong> declarados · Impreso el ${fkDisplay(ahora.fk)} a las ${ahora.hhmm}${impresoPor ? ' por '+esc(impresoPor) : ''}</div>
+    <table><thead><tr><th>Día</th><th>Turno</th><th>Planilla</th><th>Empleado</th><th class="c">Sobre</th><th class="num">Declarado</th><th class="caja">Contado</th><th class="ok">OK</th></tr></thead><tbody>
+    ${filas}
+    <tr class="tot"><td colspan="4">TOTAL DE TURNOS CERRADOS</td><td class="c">${sbCuantos(t.sobres)}</td><td class="num">${sbPesos(t.importe)}</td><td class="caja"></td><td class="ok"></td></tr>
+    </tbody></table>
+    ${notas.map(n=>`<div class="nota">${n}</div>`).join('')}
+    <div class="firma">Contó: ______________________________ &nbsp;&nbsp; Fecha: ____ / ____ / ________ &nbsp;&nbsp; Firma: ______________________________</div>
+    <button class="no-print" onclick="window.print()" style="padding:8px 16px;margin-top:14px">Imprimir / Guardar PDF</button>
+    </body></html>`;
+}
+function imprimirSobres(){
+  const v = _sobresVista;
+  if(!v || !v.planillas.length){ toast('No hay sobres para imprimir en ese rango','error'); return; }
+  let win = null;
+  try{ win = window.open('','_blank'); }catch(e){ win = null; }
+  if(!win || !win.document){ toast('El navegador bloqueó la ventana de impresión: permití las ventanas emergentes para esta página y probá de nuevo','error'); return; }
+  win.document.write(sobresHojaHtml(v, currentUser ? currentUser.name : ''));
+  win.document.close();
+  setTimeout(()=>{ try{ win.print(); }catch(e){} }, 400);
 }
 
 // ═══ Cobranzas de cuenta corriente ═══
