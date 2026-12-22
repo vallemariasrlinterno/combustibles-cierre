@@ -88,6 +88,7 @@ tr:last-child td{border-bottom:none}
 .cascada-fila.resta span:first-child{color:#374151}
 .cascada-fila.resta .precio-input-wrap{max-width:150px;flex-shrink:0}
 .cascada-signo{color:#A32D2D;font-weight:800;margin-right:6px}
+.medio-color{display:inline-block;padding:1px 9px;border-radius:999px;font-size:11.5px;font-weight:700;margin-left:6px;vertical-align:1px;white-space:nowrap}
 .cascada-fila.resultado{background:#FFF7E6;font-weight:800;font-size:15.5px;color:#92400E;border-top:2px solid #E9C46A}
 .efectivo-box{border:2px solid #185FA5;border-radius:12px;padding:16px;text-align:center;margin-bottom:1rem;background:#E6F1FB}
 .efectivo-box-label{font-size:12.5px;color:#0C447C;font-weight:700;text-transform:uppercase;letter-spacing:.3px;margin-bottom:8px}
@@ -655,7 +656,7 @@ const TURNOS=['mañana','tarde','noche'];
 
 // Versión de la plataforma. Se sube en CADA publicación: así una pantalla que quedó abierta
 // se entera de que hay una versión nueva y se actualiza sola (ver buscarActualizacion).
-const APP_VERSION = '2026.12.22.1';
+const APP_VERSION = '2026.12.22.2';
 // Identifica a ESTA pantalla (esta pestaña, desde que se abrió) entre todas las que estén usando la plataforma
 const SESION = Math.random().toString(36).slice(2) + Date.now().toString(36);
 
@@ -787,10 +788,24 @@ const MEDIOS_PAGO = [
   {id:'efectivo', label:'Efectivo'},
   {id:'pagosElectronicos', label:'Pagos Electrónicos (ShellBox / MP)'},
   {id:'tarjetaPlaya', label:'Tarjeta Posnet Playa'},
+  // Cobros hechos con el MobilePOS, la terminal amarilla (pedido de Pablo del 22/12/2026). Resta del
+  // efectivo esperado igual que las tarjetas. Los turnos cerrados antes de la 2026.12.22.2 no traen
+  // este campo: cuenta como 0, así que sus totales no cambian.
+  {id:'mobilePos', label:'MobilePOS', color:'amarillo'},
   {id:'tarjetaSelect', label:'Tarjeta Select'},
   {id:'cheque', label:'Cheque'},
   {id:'cuentaCorriente', label:'Cuenta Corriente'},
 ];
+// El color con que se identifica una terminal: en la planilla va pintado; en el PDF y en los textos, escrito.
+const COLORES_MEDIO = { amarillo: {fondo:'#FBCE07', texto:'#3F3200'} };
+function nombreMedio(m){ return m.color ? `${m.label} (${m.color})` : m.label; }
+function nombreMedioHtml(m){
+  const c = m.color ? COLORES_MEDIO[m.color] : null;
+  return c ? `${m.label} <span class="medio-color" style="background:${c.fondo};color:${c.texto}">${m.color}</span>` : nombreMedio(m);
+}
+// Las celdas de cobros que se cargan a mano, en el orden en que están en la planilla
+// (el efectivo va por los sobres y la cuenta corriente se suma sola).
+const MEDIOS_A_MANO = MEDIOS_PAGO.filter(m=>m.id!=='efectivo' && m.id!=='cuentaCorriente');
 
 function slug(s){return s.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g,'').replace(/[^a-z0-9]+/g,'_');}
 
@@ -798,7 +813,7 @@ function slug(s){return s.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f
 // venta nochero, cuenta corriente) NUNCA se heredan entre turnos: son propios de cada turno.
 // La única herencia entre turnos es la de los aforadores (Final de uno = Inicial del siguiente).
 function pagosVacios(){
-  return {efectivo:null, tarjetaPlaya:null, tarjetaSelect:null, pagosElectronicos:null,
+  return {efectivo:null, tarjetaPlaya:null, mobilePos:null, tarjetaSelect:null, pagosElectronicos:null,
           cheque:null, cuentaCorriente:0, ventaNochero:null,
           sobres:[null,null,null,null,null,null,null,null]};
 }
@@ -1177,7 +1192,7 @@ function textoCerradas(lista){
 let currentUser=null;
 let precios={}; // {producto:number}
 let mediciones=mediicionesVacias();
-let pagos={efectivo:null,tarjetaPlaya:null,tarjetaSelect:null,pagosElectronicos:null,cheque:null,cuentaCorriente:0,ventaNochero:null,sobres:[null,null,null,null,null,null,null,null]};
+let pagos=pagosVacios();
 let cuentaCorriente=[]; // {id,fecha,litros,cliente,producto,importe}
 let kerosenoActivo=false; // interruptor único: precio + Surtidor 4 (Cara 7/8). Persistente entre turnos.
 let turnosCerrados={};
@@ -1778,6 +1793,52 @@ window.addEventListener('storage', (e)=>{
   }catch(_){}
 });
 document.addEventListener('visibilitychange', alVolverAMirar);
+
+// ═══ El cursor no se pierde al pasar de una celda a otra ═══
+// Al salir de una celda la planilla guarda y vuelve a dibujar esa parte de la pantalla. Si la persona
+// estaba pasando a otra celda (con un clic o con Tab), esa celda quedaba reemplazada por una nueva,
+// idéntica, y el cursor se perdía: había que hacer clic otra vez (con Enter no pasaba). Acá se anota
+// a cuál iba y, apenas se redibuja, el cursor va a la que ocupó su lugar.
+const CELDA_DE_DATOS = /^(minp_|pago_|precio_)/;
+let _cursorIba = null;        // {id, el}: la celda a la que se estaba pasando. Vale solo mientras se atiende esa salida
+function seguirElCursor(e){
+  const iba = e && e.relatedTarget;
+  _cursorIba = (iba && iba.id) ? {id: iba.id, el: iba} : null;
+  if(!_cursorIba) return;
+  const esta = _cursorIba;
+  // Por si algo redibuja sin avisar, se vuelve a mirar apenas termina de atenderse la salida; y ahí se olvida
+  setTimeout(()=>{ devolverCursor(esta); if(_cursorIba === esta) _cursorIba = null; }, 0);
+}
+// La llaman las celdas después de redibujar (y el repaso de arriba). No hace nada si la celda a la que se
+// iba sigue en la página, si el cursor ya está en otro lado o si la celda nueva no se puede cargar.
+function devolverCursor(c){
+  c = c || _cursorIba;
+  if(!c) return;
+  try{
+    if(document.contains(c.el)) return;                       // esa celda no se redibujó: el cursor ya está donde tenía que estar
+    const act = document.activeElement;
+    if(act && act !== document.body && act !== document.documentElement) return;   // el cursor ya está en otro lado
+    const nueva = document.getElementById(c.id);
+    if(!nueva || nueva.disabled || typeof nueva.focus !== 'function') return;
+    nueva.focus();
+    if(CELDA_DE_DATOS.test(c.id) && typeof nueva.select === 'function') nueva.select();   // como hace el Enter: lo que se escriba reemplaza lo que había
+  }catch(_){}
+}
+// (se escucha "blur" bajando desde el documento: como la celda que se deja también se redibuja, el aviso que
+// sube después, "focusout", ya no llega al documento)
+document.addEventListener('blur', seguirElCursor, true);
+
+// ═══ Salir de una celda que no se cambió no guarda nada ═══
+// Cuando la planilla se redibuja (por ejemplo, porque otra pantalla la modificó y esta se pone al día), el
+// navegador avisa que "se salió" de la celda donde estaba el cursor. Esa celda es la vieja y todavía
+// muestra el valor de antes: si se lo tomaba como algo cargado por la persona, pisaba en la base lo que
+// acababa de llegar de la otra pantalla. Por eso se anota qué mostraba cada celda cuando el cursor entró,
+// y al salir solo se guarda si la persona lo cambió.
+document.addEventListener('focus', (e)=>{
+  const t = e && e.target;
+  if(t && t.id && CELDA_DE_DATOS.test(t.id)) t._alEntrar = t.value;
+}, true);
+function celdaSinCambios(el){ return !!el && typeof el._alEntrar === 'string' && el.value === el._alEntrar; }
 // Si quedan cambios sin subir, el navegador pregunta antes de cerrar la pestaña.
 window.addEventListener('beforeunload', (e)=>{ if(hayGuardadosPendientes()){ e.preventDefault(); e.returnValue=''; return ''; } });
 
@@ -2312,11 +2373,13 @@ function leerYFormatearMiles(el){
 }
 function onPrecioInput(el){ onMilesInput(el); }
 function onPrecioBlur(prod, el){
+  if(celdaSinCambios(el)){ devolverCursor(); return; }
   const n = leerYFormatearMiles(el);
   precios[prod]=n;
   guardarDraft();
   renderTotales();
   renderAvisosPrecios();
+  devolverCursor();
 }
 // Litros en Cuenta Corriente: sí admite decimales, con COMA como separador (ej. 21,82)
 function onLitrosInput(el){
@@ -3213,6 +3276,7 @@ function avanzarSiguienteCelda(idActual){
 }
 
 function actualizarMedicion(id, campo, el){
+  if(celdaSinCambios(el)){ devolverCursor(); return; }
   const raw = el.value.replace(/[^0-9]/g,'');
   const n = raw!=='' ? parseInt(raw,10) : null;
   // El campo tiene que mostrar lo que vale: si no quedó ningún número, se vacía
@@ -3224,6 +3288,7 @@ function actualizarMedicion(id, campo, el){
   renderTotales();
   // repintar toda la sección para reflejar el estado de error/cargado en la fila
   renderOperador();
+  devolverCursor();
 }
 // ═══ Sobres de efectivo: hasta 8 por turno, la suma ES el efectivo ═══
 function sumSobres(){ return (pagos.sobres||[]).reduce((s,v)=>s+(v||0),0); }
@@ -3237,6 +3302,7 @@ function normalizarPagos(esCerrado){
   if(!esCerrado) pagos.efectivo = sumSobres();
 }
 function actualizarSobre(idx, el){
+  if(celdaSinCambios(el)){ devolverCursor(); return; }
   const raw = el.value.replace(/[^0-9]/g,'');
   const n = raw==='' ? null : parseInt(raw,10);
   if(!pagos.sobres) pagos.sobres = [null,null,null,null,null,null,null,null];
@@ -3248,21 +3314,25 @@ function actualizarSobre(idx, el){
   pagos.efectivo = sumSobres();
   guardarDraft();
   renderTotales();
+  devolverCursor();
 }
 
 function actualizarPago(id, el){
+  if(celdaSinCambios(el)){ devolverCursor(); return; }
   if(id==='ventaNochero'){
     // Obligatorio informar: 0 explícito vale (queda 0), vacío = sin informar (null)
     const raw = el.value.replace(/[^0-9]/g,'');
     pagos.ventaNochero = raw==='' ? null : parseInt(raw,10);
     guardarDraft();
     renderTotales();
+    devolverCursor();
     return;
   }
   const n = leerYFormatearMiles(el);
   pagos[id] = n>0 ? n : null;
   guardarDraft();
   renderTotales();
+  devolverCursor();
 }
 
 // ═══════════════════════════════════════════════════
@@ -3351,7 +3421,7 @@ function renderTotales(){
     + `<div class="total-line grand"><span>TOTAL COMBUSTIBLES</span><span>$${totalCombustibles.toLocaleString('es-AR',{maximumFractionDigits:0})}</span></div>`;
 
   // ═══ Cascada del cierre de caja ═══
-  // Total Combustibles − (Pagos Electrónicos + Tarjeta Playa + Tarjeta Select + Cheque + Cuenta Corriente) = Efectivo Esperado
+  // Total Combustibles − (Pagos Electrónicos + Tarjeta Playa + MobilePOS + Tarjeta Select + Cheque + Cuenta Corriente) = Efectivo Esperado
   // Efectivo Esperado se compara contra el Efectivo Ingresado a mano → Diferencia (sobra/falta)
   const noEfectivo = MEDIOS_PAGO.filter(m=>m.id!=='efectivo');
   const filasResta = noEfectivo.map(m=>{
@@ -3362,8 +3432,9 @@ function renderTotales(){
       </div>`;
     }
     const filled = pagos[m.id] && pagos[m.id]>0;
-    return `<div class="cascada-fila resta">
-      <span><span class="cascada-signo">−</span>${m.label}</span>
+    const colorFila = m.color ? COLORES_MEDIO[m.color] : null;
+    return `<div class="cascada-fila resta"${colorFila ? ` style="box-shadow:inset 5px 0 0 ${colorFila.fondo}"` : ''}>
+      <span><span class="cascada-signo">−</span>${nombreMedioHtml(m)}</span>
       <div class="precio-input-wrap"><span class="peso-sign">$</span>
         <input type="text" inputmode="numeric" class="${filled?'campo-cargado':'campo-vacio'}" autocomplete="off" id="pago_${m.id}" placeholder="0"
           value="${filled?formatMiles(pagos[m.id]):''}" ${cerrado?'disabled':''}
@@ -3434,7 +3505,7 @@ function renderTotales(){
 
 // Enter en el cierre de caja: avanza en orden Pagos Electrónicos → Posnet Playa → Select → Cheque → Efectivo
 function avanzarSiguientePago(idActual){
-  const orden = ['pago_pagosElectronicos','pago_tarjetaPlaya','pago_tarjetaSelect','pago_cheque','pago_sobre_1','pago_sobre_2','pago_sobre_3','pago_sobre_4','pago_sobre_5','pago_sobre_6','pago_sobre_7','pago_sobre_8','pago_ventaNochero'];
+  const orden = MEDIOS_A_MANO.map(m=>'pago_'+m.id).concat(['pago_sobre_1','pago_sobre_2','pago_sobre_3','pago_sobre_4','pago_sobre_5','pago_sobre_6','pago_sobre_7','pago_sobre_8','pago_ventaNochero']);
   const idx = orden.indexOf(idActual);
   if(idx===-1) return;
   for(let i=idx+1;i<orden.length;i++){
@@ -4352,7 +4423,7 @@ function imprimirTurno(numPlanilla){
   const preciosPdf = (c.precios && typeof c.precios==='object') ? c.precios : {};
   const filasProductos = ventasPorTanque(c).map(p=>`<tr><td>${esc(p.tanque)}</td><td>${esc(p.etiqueta)}</td><td style="text-align:right">$${(Number(preciosPdf[p.producto])||0).toLocaleString('es-AR')}</td><td style="text-align:right">${(p.litros||0).toLocaleString('es-AR',{maximumFractionDigits:1})}</td><td style="text-align:right">$${(p.importe||0).toLocaleString('es-AR',{maximumFractionDigits:0})}</td></tr>`).join('');
   const noEfectivoPdf = MEDIOS_PAGO.filter(m=>m.id!=='efectivo');
-  const filasResta = noEfectivoPdf.map(m=>`<tr><td>− ${m.label}</td><td style="text-align:right">$${(c.pagos[m.id]||0).toLocaleString('es-AR')}</td></tr>`).join('');
+  const filasResta = noEfectivoPdf.map(m=>`<tr><td>− ${esc(nombreMedio(m))}</td><td style="text-align:right">$${(c.pagos[m.id]||0).toLocaleString('es-AR')}</td></tr>`).join('');
   const totalNoEfectivoPdf = noEfectivoPdf.reduce((s,m)=>s+(c.pagos[m.id]||0),0);
   const efectivoEsperadoPdf = c.totalCombustibles - totalNoEfectivoPdf;
   const cc = c.cuentaCorriente || [];
