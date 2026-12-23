@@ -611,7 +611,7 @@ async function fbGuardar(docName, data, base){
 
     <div class="card">
       <div class="section-title"><i class="ti ti-credit-card"></i> Cierre de caja</div>
-      <div id="cascada-wrap"></div>
+      <div id="cascada-wrap"><div id="caja-cobros"></div><div id="pv-wrap"></div><div id="caja-diferencia"></div></div>
     </div>
 
     <button class="btn btn-green btn-block" id="btn-cerrar-turno" onclick="confirmarCierre()"><i class="ti ti-lock"></i> Cerrar e informar turno</button>
@@ -656,7 +656,7 @@ const TURNOS=['mañana','tarde','noche'];
 
 // Versión de la plataforma. Se sube en CADA publicación: así una pantalla que quedó abierta
 // se entera de que hay una versión nueva y se actualiza sola (ver buscarActualizacion).
-const APP_VERSION = '2026.12.22.2';
+const APP_VERSION = '2026.12.22.3';
 // Identifica a ESTA pantalla (esta pestaña, desde que se abrió) entre todas las que estén usando la plataforma
 const SESION = Math.random().toString(36).slice(2) + Date.now().toString(36);
 
@@ -815,7 +815,7 @@ function slug(s){return s.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f
 function pagosVacios(){
   return {efectivo:null, tarjetaPlaya:null, mobilePos:null, tarjetaSelect:null, pagosElectronicos:null,
           cheque:null, cuentaCorriente:0, ventaNochero:null,
-          sobres:[null,null,null,null,null,null,null,null]};
+          sobres:[null,null,null,null,null,null,null,null], pagosVarios:[]};
 }
 function mediicionesVacias(){
   return PICOS.map(p=>({id:`p${p.pico}`, pico:p.pico, surtidor:p.surtidor, cara:p.cara, producto:p.producto, inicial:null, final:null}));
@@ -2222,6 +2222,7 @@ async function cargarEstadoTurno(Tn){
   ccTipo = null;
   ccManualAbierto = false;
   ccAvisoIgnorado = '';
+  limpiarPagoVario();
   syncCuentaCorriente();
   return res;
 }
@@ -3299,7 +3300,120 @@ function normalizarPagos(esCerrado){
     // lo pasamos al Sobre 1 para no perderlo. Los turnos ya cerrados se muestran tal cual.
     if(!esCerrado && pagos.efectivo>0) pagos.sobres[0] = pagos.efectivo;
   }
-  if(!esCerrado) pagos.efectivo = sumSobres();
+  if(!esCerrado){
+    pagos.efectivo = sumSobres();
+    pagos.pagosVarios = pagosVariosDe(pagos);
+  }
+}
+
+// ═══ Pagos varios: plata de la caja con la que se le pagó en efectivo a un proveedor ═══
+// (pedido de Pablo del 22/12/2026: el gas, el jardinero). No es un cobro: es efectivo que salió, así
+// que los sobres traen de menos exactamente eso. Se guarda en pagos.pagosVarios: [{id, a, importe}].
+// La lista desplegable arranca con PAGOS_VARIOS_FIJOS y aprende: a quien se le pagó en un turno ya
+// cerrado aparece solo. Los turnos anteriores a la 2026.12.22.3 no traen la lista: cuentan 0.
+const PAGOS_VARIOS_FIJOS = ['GAS','JARDINERO'];
+let pvSel = '', pvOtro = '', pvImporte = '';   // lo que se está cargando, sin agregar todavía
+let pvNoEs = '';                               // "no, es otro": no se vuelve a preguntar por ese texto
+let _pvPintado = null;
+function pagosVariosDe(pg){
+  return ((pg && Array.isArray(pg.pagosVarios)) ? pg.pagosVarios : []).filter(x=>x && typeof x==='object' && x.a && Number(x.importe)>0);
+}
+function sumPagosVarios(pg){ return pagosVariosDe(pg).reduce((t,x)=>t+Number(x.importe),0); }
+function limpiarPagoVario(){ pvSel=''; pvOtro=''; pvImporte=''; pvNoEs=''; _pvPintado=null; }
+// A quién se le puede pagar: los fijos primero y después los aprendidos, el más usado arriba
+function destinosConocidos(){
+  const usados = [];
+  Object.values(turnosCerrados||{}).forEach(c=>{ if(c && typeof c==='object') pagosVariosDe(c.pagos).forEach(x=>usados.push(x.a)); });
+  pagosVariosDe(pagos).forEach(x=>usados.push(x.a));
+  const fijos = new Set(PAGOS_VARIOS_FIJOS.map(identidadCliente));
+  const otros = [];
+  nombresOficialesDe(usados).forEach((v,id)=>{ if(!fijos.has(id)) otros.push(v); });
+  otros.sort((a,b)=>b.usos-a.usos || (a.nombre<b.nombre?-1:1));
+  return PAGOS_VARIOS_FIJOS.concat(otros.map(v=>v.nombre));
+}
+function onPagoVarioSel(v){
+  pvSel = v; if(v!=='__otro'){ pvOtro=''; pvNoEs=''; }
+  _pvPintado = null; renderPagosVarios();
+  const el = document.getElementById(v==='__otro' ? 'pv_otro' : 'pv_importe');
+  if(v && el) el.focus();
+}
+function onPagoVarioImporte(el){ onMilesInput(el); pvImporte = el.value; }
+// Al redibujar, el navegador avisa que "se salió" de la casilla VIEJA, con el importe de antes: ese no vale
+let _pvDibujando = false;
+function salirPagoVarioImporte(el){
+  if(_pvDibujando) return;
+  const dig = el.value.replace(/[^0-9]/g,'');
+  el.value = pvImporte = dig ? formatMiles(parseInt(dig,10)) : '';
+}
+function pagoVarioEsEseMismo(si){
+  const parecido = pagoVarioParecido();
+  if(si && parecido){ pvSel = parecido; pvOtro = ''; pvNoEs = ''; }
+  else pvNoEs = limpiarNombre(pvOtro);
+  agregarPagoVario();
+}
+// Un nombre nuevo que se parece a uno conocido (JARDINRO / JARDINERO): se pregunta antes de aprenderlo
+function pagoVarioParecido(){
+  const n = limpiarNombre(pvOtro);
+  if(pvSel!=='__otro' || n.length<3 || n===pvNoEs) return null;
+  const lista = destinosConocidos(), id = identidadCliente(n);
+  if(lista.some(x=>identidadCliente(x)===id)) return null;
+  let mejor=null, score=0;
+  lista.forEach(x=>{ const q=parecidoCliente(n,x); if(q>score){ score=q; mejor=x; } });
+  return score>=0.8 ? mejor : null;
+}
+function agregarPagoVario(){
+  if(turnosCerrados[`T${T.num}`]) return;
+  if(!pvSel){ toast('Elegí a quién se le pagó','error'); return; }
+  let a = pvSel;
+  if(pvSel==='__otro'){
+    a = limpiarNombre(pvOtro);
+    if(!identidadCliente(a)){ toast('Escribí a quién se le pagó','error'); return; }
+    a = destinosConocidos().find(x=>identidadCliente(x)===identidadCliente(a)) || a;
+  }
+  const dig = String(pvImporte).replace(/[^0-9]/g,'');
+  const importe = dig==='' ? 0 : parseInt(dig,10);
+  if(!(importe>0)){ toast('Cargá cuánto se le pagó','error'); return; }
+  if(pagoVarioParecido()){ _pvPintado=null; renderPagosVarios(true); return; }
+  pagos.pagosVarios = pagosVariosDe(pagos).concat([{id:'pv'+Date.now()+Math.random().toString(36).slice(2,6), a, importe}]);
+  limpiarPagoVario();
+  guardarDraft();
+  renderTotales();
+  toast(`✓ Pago a ${a} agregado: $${importe.toLocaleString('es-AR')}`,'success');
+}
+function eliminarPagoVario(id){
+  if(turnosCerrados[`T${T.num}`]) return;
+  pagos.pagosVarios = pagosVariosDe(pagos).filter(x=>x.id!==id);
+  guardarDraft();
+  renderTotales();
+}
+// Se redibuja solo si cambió algo de lo que muestra: al salir de otra celda la planilla repinta la
+// caja, y la lista desplegable que la persona está abriendo no se tiene que cerrar.
+function renderPagosVarios(preguntar){
+  const wrap = document.getElementById('pv-wrap');
+  if(!wrap) return;
+  const cerrado = !!turnosCerrados[`T${T.num}`];
+  const lista = pagosVariosDe(pagos), conocidos = cerrado ? [] : destinosConocidos();
+  const huella = JSON.stringify([T.num, cerrado, lista, conocidos, pvSel==='__otro']);
+  if(_pvPintado===huella) return;
+  _pvPintado = huella;
+  if(cerrado && !lista.length){ wrap.innerHTML=''; return; }
+  const total = sumPagosVarios(pagos);
+  const parecido = preguntar ? pagoVarioParecido() : null;
+  _pvDibujando = true;
+  try{ wrap.innerHTML = `<div id="pv-caja" style="border:2px solid #185FA5;border-radius:12px;padding:14px 16px;margin-bottom:1rem;background:#fff">
+    <div class="efectivo-box-label" style="margin-bottom:2px"><i class="ti ti-cash-banknote"></i> PAGOS VARIOS <span style="font-weight:400;text-transform:none">(en efectivo, con plata de la caja)</span></div>
+    ${cerrado?'':'<div style="font-size:12px;color:#6b7280;margin-bottom:10px">Si en el turno le pagaste a un proveedor, cargalo acá: se descuenta del efectivo que tiene que haber en los sobres.</div>'}
+    ${lista.map(x=>`<div class="pv-fila" style="display:flex;align-items:center;justify-content:space-between;gap:10px;padding:8px 0;border-top:1px solid #f3f4f6;font-size:14px"><span>${esc(x.a)}</span><span style="display:flex;align-items:center;gap:10px"><strong>$${Number(x.importe).toLocaleString('es-AR')}</strong>${cerrado?'':`<button class="btn btn-sm btn-danger" title="Quitar este pago" onclick="eliminarPagoVario('${esc(x.id)}')"><i class="ti ti-trash"></i></button>`}</span></div>`).join('')}
+    ${lista.length?`<div id="pv-total" style="display:flex;justify-content:space-between;padding:8px 0;border-top:2px solid #e5e7eb;font-weight:800;font-size:14px"><span>TOTAL PAGOS VARIOS</span><span>$${total.toLocaleString('es-AR')}</span></div>`:''}
+    ${cerrado?'':`<div style="display:flex;gap:10px;flex-wrap:wrap;align-items:flex-end;margin-top:6px">
+      <div style="flex:1;min-width:160px"><label for="pv_a">¿A quién?</label><select id="pv_a" onchange="onPagoVarioSel(this.value)">
+        <option value="">Elegí…</option>${conocidos.map(n=>`<option value="${esc(n)}" ${pvSel===n?'selected':''}>${esc(n)}</option>`).join('')}<option value="__otro" ${pvSel==='__otro'?'selected':''}>Otro (escribirlo)…</option></select></div>
+      ${pvSel==='__otro'?`<div style="flex:1;min-width:160px"><label for="pv_otro">Nombre</label><input type="text" id="pv_otro" maxlength="60" autocomplete="off" placeholder="Ej: ELECTRICISTA" style="text-transform:uppercase" value="${esc(pvOtro)}" oninput="pvOtro=this.value" onkeydown="if(event.key==='Enter'){event.preventDefault();document.getElementById('pv_importe').focus();}"></div>`:''}
+      <div style="min-width:130px"><label for="pv_importe">Importe</label><div class="precio-input-wrap"><span class="peso-sign">$</span><input type="text" inputmode="numeric" id="pv_importe" autocomplete="off" placeholder="0" style="text-align:right" value="${esc(pvImporte)}" oninput="onPagoVarioImporte(this)" onblur="salirPagoVarioImporte(this)" onkeydown="if(event.key==='Enter'){event.preventDefault();agregarPagoVario();}"></div></div>
+      <div><button type="button" class="btn btn-primary" id="pv-agregar" onclick="agregarPagoVario()"><i class="ti ti-plus"></i> Agregar</button></div>
+    </div>`}
+    ${parecido?`<div id="pv-parecido" style="background:#FFF7E6;border:1px solid #E9C46A;border-radius:8px;padding:8px 10px;margin-top:10px;display:flex;align-items:center;gap:10px;flex-wrap:wrap"><span style="font-size:12.5px;color:#92400E">¿Es el mismo que <strong>${esc(parecido)}</strong>?</span><span style="display:flex;gap:6px;margin-left:auto"><button type="button" class="btn btn-sm" onclick="pagoVarioEsEseMismo(true)">Sí, es ese</button><button type="button" class="btn btn-sm" onclick="pagoVarioEsEseMismo(false)">No, es otro</button></span></div>`:''}
+  </div>`; } finally { _pvDibujando = false; }
 }
 function actualizarSobre(idx, el){
   if(celdaSinCambios(el)){ devolverCursor(); return; }
@@ -3405,7 +3519,7 @@ function calcularTotales(){
   const totalCombustibles = porProducto.reduce((s,p)=>s+p.importe,0);
   const totalPagos = MEDIOS_PAGO.reduce((s,m)=>s+(pagos[m.id]||0),0);
   const porTanque = ventasPorTanqueDe(mediciones, precios, kerosenoActivo);
-  return {porProducto, porTanque, totalCombustibles, totalPagos, diferencia: totalPagos - totalCombustibles - (pagos.ventaNochero||0)};
+  return {porProducto, porTanque, totalCombustibles, totalPagos, diferencia: totalPagos + sumPagosVarios(pagos) - totalCombustibles - (pagos.ventaNochero||0)};
 }
 
 function renderTotales(){
@@ -3447,7 +3561,8 @@ function renderTotales(){
   const efectivoEsperado = totalCombustibles - totalNoEfectivo;
   const efectivoIngresado = pagos.efectivo||0;
   const ventaNochero = pagos.ventaNochero||0;
-  const diferencia = efectivoIngresado - ventaNochero - efectivoEsperado;
+  // Lo que se pagó con plata de la caja no puede estar en los sobres: se descuenta de lo esperado
+  const diferencia = efectivoIngresado + sumPagosVarios(pagos) - ventaNochero - efectivoEsperado;
 
   let estado, signo;
   if(Math.abs(diferencia)<1){ estado='cero'; signo=''; }
@@ -3456,7 +3571,7 @@ function renderTotales(){
   const montoAbs = Math.abs(diferencia).toLocaleString('es-AR',{maximumFractionDigits:0});
   const subtexto = estado==='cero' ? 'Caja exacta — perfecto' : estado==='positivo' ? 'SOBRA efectivo' : 'FALTA efectivo';
 
-  document.getElementById('cascada-wrap').innerHTML = `
+  document.getElementById('caja-cobros').innerHTML = `
     <div class="cascada">
       <div class="cascada-fila total-inicial"><span>Total Combustibles (Ventas)</span><span>$${totalCombustibles.toLocaleString('es-AR',{maximumFractionDigits:0})}</span></div>
       ${filasResta}
@@ -3494,8 +3609,9 @@ function renderTotales(){
             oninput="onMilesInput(this)" onblur="actualizarPago('ventaNochero',this)" onkeydown="if(event.key==='Enter'){event.preventDefault();this.blur();}">
         </div>
       </div>
-    </div>
-
+    </div>`;
+  renderPagosVarios();
+  document.getElementById('caja-diferencia').innerHTML = `
     <div class="diff-hero ${estado}">
       <div class="diff-hero-label">Diferencia de caja</div>
       <div class="diff-hero-val">${signo}$${montoAbs}</div>
@@ -3526,6 +3642,7 @@ function validarCierre(){
     }
   }
   if(pagos.ventaNochero==null) errores.push(`Falta informar la <strong>VENTA NOCHERO</strong> — es obligatoria, cargá <strong>0</strong> si no hubo venta`);
+  if(pvSel || /[1-9]/.test(pvImporte)) errores.push(`Quedó un <strong>pago varios</strong> a medio cargar: tocá <strong>Agregar</strong>, o dejá "Elegí…" y el importe vacío si no va`);
   PRODUCTOS.forEach(p=>{
     if(p==='Kerosene' && !kerosenoActivo) return; // excepción: inactivo, no se comercializa
     if(!precios[p] || precios[p]<=0) errores.push(`Falta el precio de <strong>${nombreProducto(p)}</strong>`);
@@ -3695,7 +3812,7 @@ async function confirmarCierre(opciones){
         Efectivo esperado: <strong>$${efectivoEsperado.toLocaleString('es-AR')}</strong><br>
         Efectivo ingresado: <strong>$${(pagos.efectivo||0).toLocaleString('es-AR')}</strong><br>
         Venta Nochero (se resta): <strong>$${(pagos.ventaNochero||0).toLocaleString('es-AR')}</strong><br>
-        Diferencia de caja: <strong>$${diferencia.toLocaleString('es-AR')}</strong><br><br>
+        ${sumPagosVarios(pagos) ? `Pagos varios en efectivo (se descuentan de lo esperado): <strong>$${sumPagosVarios(pagos).toLocaleString('es-AR')}</strong><br>` : ''}Diferencia de caja: <strong>$${diferencia.toLocaleString('es-AR')}</strong><br><br>
         Esta acción no se puede deshacer. ¿Confirmás el cierre?</p>
         <div class="modal-btns">
           <button class="btn" onclick="_corteEnCurso=null;document.getElementById('modal').innerHTML=''">Cancelar</button>
@@ -4456,7 +4573,7 @@ function imprimirTurno(numPlanilla){
     ${(c.pagos.sobres||[]).map((s,i)=> s!=null ? `<tr><td style="padding-left:18px;color:#555">Sobre ${i+1}</td><td style="text-align:right">$${s.toLocaleString('es-AR',{maximumFractionDigits:0})}</td></tr>` : '').join('')}
     <tr><td>Efectivo (suma de sobres)</td><td style="text-align:right">$${(c.pagos.efectivo||0).toLocaleString('es-AR',{maximumFractionDigits:0})}</td></tr>
     <tr><td>− Venta Nochero (minimercado)</td><td style="text-align:right">$${(c.pagos.ventaNochero||0).toLocaleString('es-AR',{maximumFractionDigits:0})}</td></tr>
-    <tr class="tot"><td>DIFERENCIA DE CAJA</td><td style="text-align:right">$${c.diferencia.toLocaleString('es-AR',{maximumFractionDigits:0})}</td></tr></tbody></table>
+    ${pagosVariosDe(c.pagos).map(x=>`<tr><td>Pago en efectivo a ${esc(x.a)} (se descuenta del efectivo esperado)</td><td style="text-align:right">$${Number(x.importe).toLocaleString('es-AR')}</td></tr>`).join('')}<tr class="tot"><td>DIFERENCIA DE CAJA</td><td style="text-align:right">$${c.diferencia.toLocaleString('es-AR',{maximumFractionDigits:0})}</td></tr></tbody></table>
     ${cc.length ? `<h2>Cuenta corriente — venta a clientes</h2>
     <table><thead><tr><th>Fecha</th><th>Litros</th><th>Cliente</th><th>Producto</th><th>Importe</th></tr></thead><tbody>${filasCC}
     <tr class="tot"><td colspan="4">TOTAL CUENTA CORRIENTE</td><td style="text-align:right">$${totalCC.toLocaleString('es-AR',{maximumFractionDigits:0})}</td></tr></tbody></table>` : ''}
@@ -4733,7 +4850,7 @@ function resumenSobres(cerrados, borradores, rango){
   const planillas = [], listadas = {};
   const deCerrado = (c, base)=>{
     const efectivo = Number(c.pagos.efectivo)||0, sobres = sobresDe(c.pagos), enSobres = suma(sobres);
-    return Object.assign(base, {estado:'cerrado', cerradoPor:c.cerradoPor, hora:c.hora, efectivo, sobres, enSobres,
+    return Object.assign(base, {estado:'cerrado', cerradoPor:c.cerradoPor, hora:c.hora, efectivo, sobres, enSobres, pagosVarios:pagosVariosDe(c.pagos),
       sinDetalle: !sobres.length && efectivo > 0,                                   // turno viejo: hay efectivo, pero no la lista de sobres
       noSuma: sobres.length > 0 && Math.round(enSobres) !== Math.round(efectivo)}); // no debería pasar: se avisa
   };
@@ -4752,7 +4869,7 @@ function resumenSobres(cerrados, borradores, rango){
       else if(p.num === numActual || hayBorrador) estado = 'enCurso';
       else return;                                                                  // todavía no empezó: no hay nada que listar
       if(estado==='sinInformar' && fk < SOBRES_CONTROL_DESDE && !sobres.length) return;   // antes del uso de corrido no se marca lo que falta
-      planillas.push(Object.assign(base, {estado, sobres, enSobres:suma(sobres), user: hayBorrador ? String(b.user||'') : ''}));
+      planillas.push(Object.assign(base, {estado, sobres, enSobres:suma(sobres), user: hayBorrador ? String(b.user||'') : '', pagosVarios: hayBorrador ? pagosVariosDe(b.pagos) : []}));
     });
   }
   // Un turno cerrado cuya fecha cae en el rango pero con un número que no es el que le toca por
@@ -4861,7 +4978,30 @@ function sobresHtml(v){
       ${hayAlgo ? `<tr id="sb-total"><td colspan="3" style="font-weight:800;background:#f9fafb">TOTAL DE TURNOS CERRADOS</td><td style="text-align:center;font-weight:800;background:#f9fafb">${sbCuantos(t.sobres)}</td><td style="text-align:right;font-weight:800;background:#f9fafb">${sbPesos(t.importe)}</td><td style="background:#f9fafb"></td></tr>` : ''}
       </tbody></table></div>
       <p style="font-size:12px;color:#9ca3af;margin-top:8px">Sale de lo que cada empleado cargó en "Sobres de efectivo" al cerrar su planilla. Los turnos sin efectivo no llevan sobre.</p>
-    </div>`;
+    </div>${(h=> h ? `<div class="card" id="sb-pagos-varios"><div class="section-title"><i class="ti ti-cash-banknote"></i> Pagos varios en efectivo</div><p style="font-size:13px;color:#6b7280;margin-bottom:8px">Plata que salió de la caja para pagarle a un proveedor. Ya no está en los sobres.</p><div class="table-wrap">${h}</div></div>` : '')(pagosVariosTablaHtml(v))}`;
+}
+// Los pagos en efectivo del rango, con el total por proveedor. Igual que los sobres: suma solo lo de
+// los turnos cerrados; lo de una planilla abierta se muestra con un asterisco.
+function pagosVariosDelRango(v){
+  const filas = [], porNombre = {}; let total = 0;
+  v.planillas.forEach(p=> (p.pagosVarios||[]).forEach(x=>{
+    const cerrado = p.estado==='cerrado', importe = Number(x.importe);
+    filas.push({p, a:x.a, importe, cerrado, quien: cerrado ? p.cerradoPor : (p.user||'—')});
+    if(!cerrado) return;
+    const id = identidadCliente(x.a) || x.a;
+    if(!porNombre[id]) porNombre[id] = {a:x.a, veces:0, importe:0};
+    porNombre[id].veces++; porNombre[id].importe += importe; total += importe;
+  }));
+  return {filas, total, porNombre:Object.values(porNombre).sort((a,b)=>b.importe-a.importe), abiertos:filas.some(f=>!f.cerrado)};
+}
+function pagosVariosTablaHtml(v){
+  const g = pagosVariosDelRango(v);
+  if(!g.filas.length) return '';
+  return `<table id="tabla-pagos-varios"><thead><tr><th>Día</th><th>Turno</th><th>Planilla</th><th>Empleado</th><th>Se le pagó a</th><th style="text-align:right">Importe</th></tr></thead><tbody>
+    ${g.filas.map(f=>`<tr><td>${sbDiaCorto(f.p.fk)}</td><td>${f.p.nombre}${etiquetaParte(f.p)}</td><td>${pStr(f.p.num)}</td><td>${esc(f.quien)}</td><td>${esc(f.a)}${f.cerrado?'':' *'}</td><td style="text-align:right">${sbPesos(f.importe)}</td></tr>`).join('')}
+    ${g.porNombre.length>1 ? g.porNombre.map(n=>`<tr class="pv-subtotal"><td colspan="5">Total ${esc(n.a)} (${n.veces} pago${n.veces!==1?'s':''})</td><td style="text-align:right">${sbPesos(n.importe)}</td></tr>`).join('') : ''}
+    <tr class="tot"><td colspan="5" style="font-weight:800">TOTAL PAGOS VARIOS</td><td style="text-align:right;font-weight:800">${sbPesos(g.total)}</td></tr></tbody></table>
+    ${g.abiertos ? '<p class="nota" style="font-size:12px">* De una planilla que todavía no se cerró: no está en el total.</p>' : ''}`;
 }
 // La hoja para imprimir: una fila por sobre, con lugar para anotar lo contado y tildar.
 function sobresHojaHtml(v, impresoPor){
@@ -4921,6 +5061,7 @@ function sobresHojaHtml(v, impresoPor){
     <tr class="tot"><td colspan="4">TOTAL DE TURNOS CERRADOS</td><td class="c">${sbCuantos(t.sobres)}</td><td class="num">${sbPesos(t.importe)}</td><td class="caja"></td><td class="ok"></td></tr>
     </tbody></table>
     ${notas.map(n=>`<div class="nota">${n}</div>`).join('')}
+    ${(h=> h ? `<h1 style="font-size:14px;margin-top:14px">Pagos varios en efectivo (no están en los sobres)</h1>${h}` : '')(pagosVariosTablaHtml(v))}
     <div class="firma">Contó: ______________________________ &nbsp;&nbsp; Fecha: ____ / ____ / ________ &nbsp;&nbsp; Firma: ______________________________</div>
     <button class="no-print" onclick="window.print()" style="padding:8px 16px;margin-top:14px">Imprimir / Guardar PDF</button>
     </body></html>`;
