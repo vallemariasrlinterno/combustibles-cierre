@@ -570,12 +570,13 @@ async function fbGuardar(docName, data, base){
       <div class="logo">⛽ Combustibles Cierre</div>
       <div class="header-right">
         <span id="op-user-badge" class="badge badge-operador"></span>
-        <button class="btn btn-sm" onclick="doLogout()"><i class="ti ti-logout"></i> Salir</button>
+        <button class="btn btn-sm" onclick="salirDePlanilla()"><i class="ti ti-logout"></i> Salir</button>
       </div>
     </div>
 
     <div id="estado-guardado" class="eg" style="display:none"></div>
     <div id="aviso-turno-viejo"></div>
+    <div id="aviso-anterior"></div>
     <div id="aviso-cierre"></div>
     <div class="card">
       <div id="op-planilla-info" style="font-size:14px"></div>
@@ -656,7 +657,7 @@ const TURNOS=['mañana','tarde','noche'];
 
 // Versión de la plataforma. Se sube en CADA publicación: así una pantalla que quedó abierta
 // se entera de que hay una versión nueva y se actualiza sola (ver buscarActualizacion).
-const APP_VERSION = '2026.12.22.3';
+const APP_VERSION = '2026.12.26.1';
 // Identifica a ESTA pantalla (esta pestaña, desde que se abrió) entre todas las que estén usando la plataforma
 const SESION = Math.random().toString(36).slice(2) + Date.now().toString(36);
 
@@ -1691,7 +1692,7 @@ function actualizarAhora(){
 // Cada 30 segundos: repinta lo que depende de la hora; cada minuto, si la pantalla de ingreso está
 // a la vista, la pone al día con la base (hora y planillas cerradas); cada 5 minutos, busca versión nueva.
 let _latidos = 0;
-function repintarLoQueDependeDeLaHora(){ if(enIngreso()) pintarLoginInfo(); else { pintarAvisoTurnoViejo(); pintarAvisoCierre(); } }
+function repintarLoQueDependeDeLaHora(){ if(enIngreso()) pintarLoginInfo(); else { pintarAvisoTurnoViejo(); pintarAvisoAnterior(); pintarAvisoCierre(); } }
 async function latido(){
   _latidos++;
   try{
@@ -1701,6 +1702,7 @@ async function latido(){
     if(_horaCandidata) verificarHora();                       // una medición en duda no queda sin resolver
     if(enLogin && !document.hidden && _latidos % 2 === 0) ponerAlDiaIngreso();
     if(_latidos % 10 === 0){
+      if(!enLogin && _estadoDe) await revisarAnterior();
       const passVacio = !(document.getElementById('inp-pass').value);
       // Los cortes de planilla (cambio de precio) cambian la numeración: la pantalla de ingreso y
       // el panel se ponen al día solos. Una planilla que alguien tiene abierta no cambia de número.
@@ -1886,6 +1888,7 @@ async function abrirPlanilla(Tn, vuelta){
   if(r.recuperado) toast('Recuperé lo que habías cargado y no se había llegado a guardar','success');
   else if(alDia.length) toast(`Actualicé el Inicial de ${alDia.length} pico${alDia.length>1?'s':''} con el cierre de la planilla ${pStr(alDia[0].planilla)}`,'success');
   if(r.elegir) ofrecerEspejo(r.elegir);
+  revisarAnterior();
   // Borradores sueltos de planillas que ya están cerradas: se limpian por detrás
   if(r.superados && r.superados.length) limpiarBorradoresSuperados(r.superados);
   return true;
@@ -2052,9 +2055,28 @@ async function doLogin(){
   if(abrio && !v && salteadas.length && currentUser && _estadoDe===`T${toca.num}` && !turnosCerrados[_estadoDe])
     toast(`${textoCerradas(salteadas)}: esta es la que sigue, la ${pStr(toca.num)} (${toca.nombre})`,'success');
 }
+// El botón "Salir" del empleado. Si la planilla está completa y sin cerrar, se le pregunta antes: el
+// 25/12/2026 dos turnos quedaron cargados enteros y sin cerrar porque se fueron sin confirmar.
+function salirDePlanilla(){
+  const key = `T${T.num}`;
+  const falta = !!currentUser && currentUser.role!=='admin' && _estadoDe===key && !turnosCerrados[key] && !_cerradosAca[key] && !_cerrando
+    && validarCierre().length===0;
+  if(!falta){ doLogout(); return; }
+  document.getElementById('modal').innerHTML = `
+    <div class="modal-overlay"><div class="modal" id="modal-salir" style="max-width:460px">
+      <h2><i class="ti ti-lock-open" style="color:#BA7517"></i> ¿Terminaste el turno?</h2>
+      <p>La planilla <strong>${pStr(T.num)}</strong> (${T.nombre}) está completa, pero <strong>falta cerrarla</strong>.<br><br>Si todavía estás en turno podés salir igual: lo cargado queda guardado.</p>
+      <div class="modal-btns" style="flex-wrap:wrap">
+        <button class="btn" onclick="document.getElementById('modal').innerHTML=''">Volver</button>
+        <button class="btn" onclick="doLogout()">Salir sin cerrar</button>
+        <button class="btn btn-green" onclick="confirmarCierre()">Cerrar la planilla</button>
+      </div>
+    </div></div>`;
+}
 function doLogout(){
   currentUser=null;
   _estadoDe=null;
+  _anterior=null;
   _reintento=null;
   document.getElementById('modal').innerHTML='';
   showScreen('login');
@@ -2976,6 +2998,45 @@ function renderCuentaCorriente(cerrado){
 // ═══════════════════════════════════════════════════
 // Si la planilla que está en pantalla es de un turno que ya terminó y sigue abierta, se
 // avisa bien visible: evita que el turno siguiente siga cargando en la planilla del anterior.
+// ═══ ¿La planilla anterior quedó sin cerrar? ═══
+// Se lee de la base (qué está cerrado y qué quedó cargado) al abrir la planilla, cada 5 minutos mientras
+// siga abierta y al cerrar. _anterior = {de, num, user, turno, finales} si está sin cerrar; null si no, o si no se sabe.
+let _anterior = null;
+function anteriorSinCerrar(){ return (_anterior && _anterior.de===_estadoDe && !turnosCerrados[`T${_anterior.num}`]) ? _anterior : null; }
+function anotarAnterior(cerrados, borradores){
+  const num = T.num-1, actual = turnoActual().num;
+  // Las muy viejas pueden estar archivadas: de esas no se dice nada
+  if(!_estadoDe || num<P0 || actual==null || num < actual-TURNOS_SIEMPRE_EN_VIVO || !cerrados || cerrados[`T${num}`]){ _anterior = null; return; }
+  const b = (borradores && borradores[`T${num}`] && typeof borradores[`T${num}`]==='object') ? borradores[`T${num}`] : null;
+  const finales = {};
+  if(b) (Array.isArray(b.mediciones)?b.mediciones:[]).forEach(m=>{ if(m && m.final!=null) finales[m.pico] = m.final; });
+  _anterior = {de:_estadoDe, num, user:b ? String(b.user||'') : '', turno:b ? String(b.turno||'') : '', finales};
+}
+async function revisarAnterior(){
+  const de = _estadoDe;
+  if(!de || turnosCerrados[de]) return;
+  if(turnosCerrados[`T${T.num-1}`]){ _anterior = null; pintarAvisoAnterior(); return; }
+  const [rc, rb] = await Promise.all([fbLeer('turnosCerrados'), fbLeer('draftActual')]);
+  if(_estadoDe!==de || !rc.ok || !rb.ok) return;           // cambió la planilla, o no se pudo saber: queda como estaba
+  anotarAnterior((rc.datos && typeof rc.datos==='object') ? rc.datos : {}, rb.datos);
+  renderAvisosMediciones();
+  pintarAvisoAnterior();
+}
+function nombreAnterior(a){ return `<strong>${pStr(a.num)}</strong>${a.turno?` (${esc(a.turno)})`:''}${a.user?`, de <strong>${esc(a.user)}</strong>,`:''}`; }
+function pintarAvisoAnterior(){
+  const el = document.getElementById('aviso-anterior');
+  if(!el) return;
+  let html = '';
+  try{
+    const a = anteriorSinCerrar(), esAdmin = currentUser && currentUser.role==='admin';
+    // En el horario de relevo es normal que el que sale todavía esté cargando
+    if(currentUser && a && !turnosCerrados[_estadoDe] && (esAdmin || !ventanaCambio())){
+      const quien = (a.user && a.user!==currentUser.name) ? `${esc(a.user)} o a Franco` : 'Franco';
+      html = `<div class="alert alert-warning" style="font-size:14px"><i class="ti ti-lock-open" style="font-size:20px"></i><span>La planilla anterior, la ${nombreAnterior(a)} sigue <strong>sin cerrar</strong>. ${esAdmin ? 'Conviene cerrar primero esa.' : `Avisale a ${quien}. Vos seguí normalmente con la tuya.`}</span></div>`;
+    }
+  }catch(e){}
+  ponerSiCambio(el, html);
+}
 function pintarAvisoTurnoViejo(){
   const el = document.getElementById('aviso-turno-viejo');
   if(!el) return;
@@ -3016,6 +3077,7 @@ function renderOperador(){
   // El corte por cambio de precio es de la planilla que se está trabajando: no de una vieja ni de una cerrada
   const bCorte = document.getElementById('btn-corte-precio'); if(bCorte) bCorte.style.display = (cerrado || !esPlanillaVigente() || (T.partes && T.parte < T.partes)) ? 'none' : '';
   pintarAvisoTurnoViejo();
+  pintarAvisoAnterior();
   pintarAvisoCierre();
   document.getElementById('adm-mode-banner').innerHTML = esAdmin ? `
     <div style="background:#185FA5;color:#fff;border-radius:10px;padding:10px 16px;margin-bottom:12px;display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
@@ -3191,7 +3253,7 @@ function litrosDePico(m){
 function picoDioLaVuelta(m){ return !!m && m.inicial!=null && m.final!=null && m.final<m.inicial && litrosDePico(m)!=null; }
 function lecturaInvalida(m){ return !!m && m.inicial!=null && m.final!=null && m.final<m.inicial && litrosDePico(m)==null; }
 
-function detectarAdvertenciasMediciones(){
+function detectarAdvertenciasMediciones(alCerrar){
   const avisos=[];
   PICOS.forEach(p=>{
     if(p.producto==='Kerosene' && !kerosenoActivo) return; // inactivo, no genera avisos
@@ -3212,10 +3274,23 @@ function detectarAdvertenciasMediciones(){
       }
     }
     const prev = buscarFinalTurnoAnterior(p.pico);
-    if(prev!=null && m.inicial!=null && m.inicial!==prev.valor){
+    // Si en el medio quedó una planilla sin cerrar, es lógico que el Inicial sea más alto que ese Final viejo:
+    // solo se avisa si es más BAJO (el aforador no vuelve para atrás, salvo que haya dado la vuelta)
+    const pegada = !!prev && prev.planilla===T.num-1;
+    if(prev!=null && m.inicial!=null && (pegada ? m.inicial!==prev.valor : (m.inicial<prev.valor && prev.valor-m.inicial < TOPE_AFORADOR-LITROS_IMPOSIBLES))){
       avisos.push({tipo:'warning', texto:`<strong>Pico ${p.pico}</strong> (${etiquetaPico(p.pico)}): la planilla ${pStr(prev.planilla)} cerró este pico en ${prev.valor.toLocaleString('es-AR')}, pero cargaste ${m.inicial.toLocaleString('es-AR')} como Inicial. Verificá la lectura del surtidor.`});
     }
   });
+  // La anterior está sin cerrar pero ya tiene sus Finales cargados: se compara con esos, en un solo renglón
+  const a = anteriorSinCerrar();
+  if(a && (alCerrar || !ventanaCambio())){
+    const distintos = PICOS.filter(p=>{
+      if(p.producto==='Kerosene' && !kerosenoActivo) return false;
+      const m = mediciones.find(x=>x && x.pico===p.pico);
+      return m && m.inicial!=null && a.finales[p.pico]!=null && m.inicial!==a.finales[p.pico];
+    }).map(p=>p.pico).sort((x,y)=>x-y);
+    if(distintos.length) avisos.push({tipo:'warning', texto:`El <strong>Inicial</strong> ${distintos.length===1?'del pico':'de los picos'} <strong>${distintos.join(', ')}</strong> no es igual al Final cargado en la planilla ${pStr(a.num)}${a.user?` (${esc(a.user)})`:''}. Verificá la lectura del surtidor.`});
+  }
   return avisos;
 }
 
@@ -3723,9 +3798,9 @@ async function confirmarCierre(opciones){
   // Se trae lo último de la base: puede que la planilla anterior haya cerrado recién (y haya
   // que poner al día los Iniciales), o que esta misma ya la haya cerrado otra pantalla.
   // Para un corte se mira además que nadie haya empezado una planilla posterior.
-  const [rc, rdc] = await Promise.all([fbLeer('turnosCerrados'), conCorte ? fbLeer('draftActual') : Promise.resolve({ok:true, datos:{}})]);
+  const [rc, rdc] = await Promise.all([fbLeer('turnosCerrados'), fbLeer('draftActual')]);
   if(_estadoDe!==key) return;
-  if(rc.ok && !rdc.ok){ rc.ok = false; rc.error = rdc.error; }
+  if(conCorte && rc.ok && !rdc.ok){ rc.ok = false; rc.error = rdc.error; }
   if(!rc.ok){
     document.getElementById('modal').innerHTML = `
       <div class="modal-overlay"><div class="modal" style="max-width:480px">
@@ -3760,6 +3835,7 @@ async function confirmarCierre(opciones){
       return;
     }
   }
+  if(rdc.ok) anotarAnterior(turnosCerrados, rdc.datos);
   const alDia = ponerAlDiaIniciales();
   if(alDia.length) guardarDraft();
   renderOperador();
@@ -3793,8 +3869,11 @@ async function confirmarCierre(opciones){
   // Lo que conviene mirar antes de confirmar, todo junto y a la vista
   const paraRevisar = [];
   if(alDia.length) paraRevisar.push(`Se actualizó el <strong>Inicial</strong> de ${alDia.length} pico${alDia.length>1?'s':''} (${alDia.map(x=>x.pico).join(', ')}) con el cierre de la planilla ${pStr(alDia[0].planilla)}, que cerró después de que abriste esta. Los totales de abajo ya lo tienen en cuenta.`);
-  if(T.num-1>=P0 && !turnosCerrados[`T${T.num-1}`]) paraRevisar.push(`La planilla anterior (${pStr(T.num-1)}) todavía no está cerrada: los Iniciales no se pueden comparar con sus Finales.`);
-  detectarAdvertenciasMediciones().filter(a=>a.tipo==='warning').forEach(a=>paraRevisar.push(a.texto));
+  if(T.num-1>=P0 && !turnosCerrados[`T${T.num-1}`]) {
+    const a = anteriorSinCerrar();
+    paraRevisar.push(`La planilla anterior (${pStr(T.num-1)})${a && a.user ? `, de <strong>${esc(a.user)}</strong>,` : ''} todavía no está cerrada. Podés cerrar la tuya igual.`);
+  }
+  detectarAdvertenciasMediciones(true).filter(a=>a.tipo==='warning').forEach(a=>paraRevisar.push(a.texto));
   detectarAdvertenciasPrecios().forEach(t=>paraRevisar.push(t));
   if(esPlanillaCortada(T.num-1) && preciosIgualesA(turnosCerrados[`T${T.num-1}`])) paraRevisar.push(`Los precios son los <strong>mismos</strong> que en la planilla ${pStr(T.num-1)}, que se cerró por cambio de precio. Revisá que hayas cargado los precios nuevos.`);
   const avisoRevisar = paraRevisar.length
@@ -4091,12 +4170,36 @@ async function verCapacidad(){
     <div class="modal-btns"><button class="btn btn-primary" onclick="document.getElementById('modal').innerHTML=''">Cerrar</button></div>
   </div></div>`;
 }
+// Planillas de turnos que ya terminaron, con datos cargados y sin cerrar (de la más vieja a la más nueva,
+// que es el orden en que conviene cerrarlas). La del que está saliendo, en el relevo, todavía no cuenta.
+function planillasSinCerrar(cerrados, borradores){
+  const actual = turnoActual().num, v = ventanaCambio();
+  if(actual==null || !borradores || typeof borradores!=='object') return [];
+  return Object.keys(borradores).filter(k=>/^T\d+$/.test(k)).map(k=>({k, num:Number(k.slice(1)), b:borradores[k]})).filter(x=>{
+    if(!x.b || typeof x.b!=='object' || !/^\d{4}-\d{2}-\d{2}$/.test(String(x.b.fk)) || (cerrados && cerrados[x.k])) return false;
+    if(x.num>=actual || x.num < actual-TURNOS_SIEMPRE_EN_VIVO || (v && v.saliente && v.saliente.num===x.num)) return false;
+    const pg = x.b.pagos || {};
+    return (Array.isArray(x.b.mediciones)?x.b.mediciones:[]).some(m=>m && m.final!=null) || (Array.isArray(x.b.cuentaCorriente) && x.b.cuentaCorriente.length>0)
+      || MEDIOS_PAGO.some(m=>Number(pg[m.id])>0) || pagosVariosDe(pg).length>0;
+  }).sort((a,b)=>a.num-b.num);
+}
+function avisoSinCerrarHtml(cerrados, borradores){
+  const lista = planillasSinCerrar(cerrados, borradores);
+  if(!lista.length) return '';
+  return `<div class="card" id="aviso-sin-cerrar" style="margin-bottom:1rem;background:#FAEEDA;border:1px solid #BA7517;color:#633806;font-size:14px;line-height:1.5">
+    <strong><i class="ti ti-lock-open"></i> ${lista.length===1 ? 'Quedó una planilla cargada y sin cerrar' : `Quedaron ${lista.length} planillas cargadas y sin cerrar. Cerralas en este orden`}:</strong>
+    ${lista.map(x=>{ const ti = ['mañana','tarde','noche'].indexOf(String(x.b.turno)); return `<div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-top:8px"><span><strong>${pStr(x.num)}</strong> · ${esc(x.b.turno||'')} del ${fkDisplay(x.b.fk)} · ${esc(x.b.user||'—')}</span>${ti>=0?`<button class="btn btn-sm btn-primary" onclick="abrirPlanillaAdmin('${x.b.fk}',${ti},${x.num})"><i class="ti ti-pencil"></i> Abrir para cerrarla</button>`:''}</div>`; }).join('')}
+  </div>`;
+}
 async function _renderAdm(el, vigente){
   if(admSection==='resumen'){
     const cerrados = await cargarTurnosHistorico(admFk||T.fk, admFk||T.fk) || {};
     if(!vigente()) return;
     turnosCerrados = cerrados;
     if(absorberCortes(cerrados)) T = turnoActual();
+    const rbor = await fbLeer('draftActual');
+    if(!vigente()) return;
+    const avisoAbiertas = avisoSinCerrarHtml(cerrados, rbor.ok ? rbor.datos : null);
     if(!admFk) admFk = T.fk;
     const fk = admFk;
     const esHoy = fk===T.fk;
@@ -4149,7 +4252,7 @@ async function _renderAdm(el, vigente){
       </div>`;
     }).join('');
 
-    el.innerHTML = `
+    el.innerHTML = avisoAbiertas + `
       <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:1rem;flex-wrap:wrap;gap:8px">
         <div style="display:flex;align-items:center;gap:8px">
           <button class="btn btn-sm" onclick="admFk='${prevFk}';renderAdmContent()" ${esPrimerDia?'disabled':''}><i class="ti ti-chevron-left"></i></button>
