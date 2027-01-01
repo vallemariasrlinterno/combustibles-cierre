@@ -660,7 +660,7 @@ const TURNOS=['mañana','tarde','noche'];
 
 // Versión de la plataforma. Se sube en CADA publicación: así una pantalla que quedó abierta
 // se entera de que hay una versión nueva y se actualiza sola (ver buscarActualizacion).
-const APP_VERSION = '2026.12.30.1';
+const APP_VERSION = '2027.01.01.1';
 // Identifica a ESTA pantalla (esta pestaña, desde que se abrió) entre todas las que estén usando la plataforma
 const SESION = Math.random().toString(36).slice(2) + Date.now().toString(36);
 
@@ -2248,6 +2248,7 @@ async function cargarEstadoTurno(Tn){
     // Heredar lecturas: el Inicial de cada pico es el Final del último turno cerrado.
     // Editable igual, por si el aforador real difiere (la advertencia de continuidad sigue vigilando).
     res.inicialesAlDia = ponerAlDiaIniciales();
+    if(!_colaBorr[key] && _regFoto[key]===null) _regFoto[key] = regFotoInicial(vigentes);
   }
   normalizarPagos(!!cerrado);
   // El formulario de cuenta corriente arranca limpio en cada turno: el cliente solo
@@ -2445,6 +2446,7 @@ async function toggleKeroseno(){
   const r = await fbGuardar('kerosenoEstado', {activo: nuevo});
   if(!r.ok){ toast('No se pudo cambiar el kerosene: '+r.error, 'error'); return; }
   kerosenoActivo = nuevo;
+  regAnotar('ajuste', {m:`${nuevo?'Activó':'Desactivó'} el kerosene`});
   toast(kerosenoActivo ? '✓ Kerosene activado' : '✓ Kerosene desactivado', 'success');
   renderOperador();
 }
@@ -5470,7 +5472,7 @@ function regAnotar(e, datos, quien){
     if(e==='carga' && ult && ult.e==='carga' && ult.q===ev.q && ult.p===ev.p && ult.o===ev.o){
       ev.ch.forEach(c=>{
         const y = ult.ch.find(x=>x.c===c.c);
-        if(y && regIgual(y.d, c.a)) y.d = c.d; else ult.ch.push(c);
+        if(y && regIgual(y.d, c.a)){ y.d = c.d; y.f = c.f; } else ult.ch.push(c);
       });
       ult.t = ev.t;
     } else t.ev.push(ev);
@@ -5556,7 +5558,7 @@ function regTexto(h){
     case 'salida': return 'Salió';
     case 'fallido': return h.m==='bloqueado' ? 'Quiso entrar estando bloqueado' : 'Contraseña incorrecta';
     case 'abrio': return 'Abrió la planilla'+(h.o && h.o!==h.q ? ' que estaba cargando '+h.o : '');
-    case 'cierre': return `Cerró la planilla: ${cierre()}`;
+    case 'cierre': return `Cerró la planilla${h.corte?' por cambio de precio':''}: ${cierre()}`;
     case 'reapertura': return `Reabrió la planilla${h.o?' que había cerrado '+h.o:''}: ${cierre()}`;
     case 'eliminado': return `Borró la planilla${h.o?' que había cerrado '+h.o:''}: ${cierre()}`;
     case 'recuperado': return 'Recuperó la planilla de la papelera';
@@ -5579,6 +5581,24 @@ function regSenales(tandas, hechos){
   });
   agrupar(viejo.filter(h=>h.e==='carga' && h.o && h.o!==h.q), h=>h.app+h.q+'|'+h.o+'|'+h.p).forEach(l=>{
     add(2, l[l.length-1].t, `<b>${regEsc(l[0].q)}</b> cambió la planilla <b>${regPl(l[0].p)}</b> que estaba cargando <b>${regEsc(l[0].o)}</b> (${l.reduce((n,h)=>n+h.ch.length,0)} cambios)`);
+  });
+  // Lecturas iniciales que no son las del cierre anterior, y precios: cuenta cómo quedaron, no las idas y vueltas
+  agrupar(viejo.filter(h=>h.e==='carga' && h.app==='C'), h=>h.p).forEach(l=>{
+    const ult = new Map(), pre = new Map();
+    l.forEach(h=>h.ch.forEach(c=>{
+      const m = /^Pico (\d+) inicial$/.exec(c.c);
+      if(m) ult.set(m[1], {h, c});
+      else if(/^Precio /.test(c.c)){ const v = pre.get(c.c); pre.set(c.c, {h, a:v ? v.a : c.a, d:c.d}); }
+    }));
+    ult.forEach(({h, c}, n)=>{
+      if(c.f===undefined || c.f===null || regIgual(c.d, null) || regIgual(c.d, c.f)) return;
+      const dif = Number(c.d) - Number(c.f);
+      add(2, h.t, `<b>${regEsc(h.q)}</b> cambió la lectura inicial del pico ${n} en la <b>${regPl(h.p)}</b>: puso ${regValor(c.d)} y el cierre anterior terminó en ${regValor(c.f)} (${Math.abs(dif).toLocaleString('es-AR')} litros ${dif>0?'menos':'más'} de venta)`);
+    });
+    const cam = [...pre].filter(x=>!regIgual(x[1].a, null) && !regIgual(x[1].a, x[1].d));
+    agrupar(cam.map(x=>Object.assign({n:x[0].replace('Precio ','')}, x[1])), x=>x.h.q).forEach(g=>{
+      add(g.some(x=>(Number(x.d)||0)<Number(x.a)) ? 2 : 1, g[g.length-1].h.t, `<b>${regEsc(g[0].h.q)}</b> cambió ${g.length>1?'los precios':'el precio'} en la <b>${regPl(g[0].h.p)}</b>: ${g.map(x=>`${regEsc(x.n)} de ${regPlata(x.a)} a ${regPlata(x.d)}`).join(', ')}`);
+    });
   });
   viejo.forEach(h=>{
     if(h.e==='carga') h.ch.forEach(c=>{
@@ -5708,7 +5728,7 @@ function regCambiosPlanilla(a, b){
   lista(pa.pagosVarios, pb.pagosVarios, r=>'Pago en efectivo a '+r.a, r=>regPlata(r.importe));
   return l;
 }
-function regResumenTurno(c){ return {p:c.planilla, tot:Math.round(c.totalCombustibles||0), ef:(c.pagos||{}).efectivo||0, dif:Math.round(c.diferencia||0)}; }
+function regResumenTurno(c){ return Object.assign({p:c.planilla, tot:Math.round(c.totalCombustibles||0), ef:(c.pagos||{}).efectivo||0, dif:Math.round(c.diferencia||0)}, c.corte===true ? {corte:1} : {}); }
 function regNombreUsuario(uid){ return (USERS.find(u=>u.id===uid)||{}).name || uid; }
 // Se llama desde fbActualizar, el lugar por donde pasa todo lo que se guarda: así no hay cambio que no quede anotado.
 // De quién y de cuándo es lo que espera para subir. Si antes de que suba lo de uno sigue cargando otro,
@@ -5718,9 +5738,22 @@ function regPartes(item, fotoTxt, recuperado){
     const l = (item && item.reg ? item.reg : []).slice(), u = l[l.length-1], yo = currentUser.name;
     const x = (recuperado && recuperado.q) ? {txt:fotoTxt, q:recuperado.q, t:Number(recuperado.t)||undefined} : {txt:fotoTxt, q:yo, t:Math.round(ahoraReal())};
     if(x.q!==yo) x.rec = yo;
+    x.ini = regInicialesDistintas();
     if(u && u.q===x.q && u.rec===x.rec) l[l.length-1] = x; else l.push(x);
     return l;
   }catch(e){ console.warn('registro:', e); return []; }
+}
+// De dónde parte una planilla recién abierta: las iniciales y los precios que puso la plataforma, y nada más
+function regFotoInicial(vigentes){
+  const precios = {};
+  PRODUCTOS.forEach(p=>{ const pv = esPlanillaVigente() ? null : buscarPrecioTurnoAnterior(p); precios[p] = pv ? pv.valor : (Number((vigentes||{})[p])||0); });
+  return {mediciones:PICOS.map(p=>{ const f = (p.producto==='Kerosene' && !kerosenoActivo) ? null : buscarFinalTurnoAnterior(p.pico); return {pico:p.pico, inicial:f ? f.valor : null, final:null}; }), precios, pagos:{}, cuentaCorriente:[]};
+}
+// Las iniciales que no son las del cierre anterior: {pico: en cuánto terminó ese cierre}
+function regInicialesDistintas(){
+  let r = null;
+  mediciones.forEach(m=>{ if(!m || m.inicial==null) return; const f = buscarFinalTurnoAnterior(m.pico); if(f && f.valor!==m.inicial) (r = r || {})[m.pico] = f.valor; });
+  return r;
 }
 // Anota los cambios de una planilla, de 'a' a 'b', separando las partes de cada persona
 function regPlanilla(k, a, b, partes, quien){
@@ -5730,6 +5763,7 @@ function regPlanilla(k, a, b, partes, quien){
     const f = i===l.length-1 ? b : JSON.parse(x.txt);
     if(de && de!==x.q && !(k in _regDueno)) _regDueno[k] = de;
     const ch = regCambiosPlanilla(a, f), o = _regDueno[k];
+    if(x.ini) ch.forEach(c=>{ const m = /^Pico (\d+) inicial$/.exec(c.c); if(m && x.ini[m[1]]!==undefined) c.f = x.ini[m[1]]; });     // f: en cuánto terminó el cierre anterior
     if(ch.length) regAnotar('carga', Object.assign({p:Number(k.slice(1)), ch}, (o && o!==x.q) ? {o} : {}, x.rec ? {rec:x.rec} : {}, x.t ? {t:x.t} : {}), x.q);
     if(x.rec && !(k in _regDueno)) _regDueno[k] = x.q;      // la planilla era de quien la había cargado, no del que la recuperó
     a = f; de = x.q;
@@ -5762,7 +5796,7 @@ function regDocumento(doc, base, antesTxt, nuevo, quien, igual, opciones){
         if(_cerradosAca[k]) return;                                                   // ya se anotó todo al cerrarla
         // Si lo que hay en la base lo mandó esta pantalla y no se había llegado a saber, se anota ahora
         // ('igual' es eso mismo: la base ya tenía justo lo que se iba a guardar).
-        const mio = igual ? b : enBase, a = (mio && mio.ses===SESION && (k in _regFoto)) ? _regFoto[k] : enBase;
+        const mio = igual ? b : enBase, a = (!enBase || (mio && mio.ses===SESION)) && (k in _regFoto) ? _regFoto[k] : enBase;
         if(igual && !(b.ses===SESION && (k in _regFoto))) return;
         if(b.reabierto && !(a && a.reabierto) ) { _regFoto[k] = b; return; }          // la reapertura se anota aparte
         regPlanilla(k, a, b, (opciones && opciones.regDe===k) ? opciones.partes : null, quien);
