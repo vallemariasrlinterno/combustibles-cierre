@@ -88,6 +88,9 @@ tr:last-child td{border-bottom:none}
 .cascada-fila.resta span:first-child{color:#374151}
 .cascada-fila.resta .precio-input-wrap{max-width:150px;flex-shrink:0}
 .cascada-signo{color:#A32D2D;font-weight:800;margin-right:6px}
+.vn-caja:has(.vn-mal){border-color:#BA7517!important;background:#FAEEDA!important}
+.vn-caja:has(.vn-mal) .vn-titulo{color:#633806!important}
+.vn-caja:has(.vn-mal) .vn-ok{display:none}
 .medio-color{display:inline-block;padding:1px 9px;border-radius:999px;font-size:11.5px;font-weight:700;margin-left:6px;vertical-align:1px;white-space:nowrap}
 .cascada-fila.resultado{background:#FFF7E6;font-weight:800;font-size:15.5px;color:#92400E;border-top:2px solid #E9C46A}
 .efectivo-box{border:2px solid #185FA5;border-radius:12px;padding:16px;text-align:center;margin-bottom:1rem;background:#E6F1FB}
@@ -660,7 +663,7 @@ const TURNOS=['mañana','tarde','noche'];
 
 // Versión de la plataforma. Se sube en CADA publicación: así una pantalla que quedó abierta
 // se entera de que hay una versión nueva y se actualiza sola (ver buscarActualizacion).
-const APP_VERSION = '2027.01.01.1';
+const APP_VERSION = '2027.01.01.2';
 // Identifica a ESTA pantalla (esta pestaña, desde que se abrió) entre todas las que estén usando la plataforma
 const SESION = Math.random().toString(36).slice(2) + Date.now().toString(36);
 
@@ -1241,9 +1244,9 @@ function ErrorDeLectura(msg){ const e = new Error(msg); e.deLectura = true; retu
 let _cacheArchivo = {};               // doc -> {version, datos}: lo ya bajado, mientras nadie lo modifique
 function olvidarCacheArchivo(){ _cacheArchivo = {}; }
 // Marca de última modificación de un documento, sin bajarlo entero
-async function fbVersion(docName){
+async function fbVersion(docName, base){
   let r;
-  try{ r = await pedir(`${FB_BASE}/${docName}?key=${FB_API_KEY}&mask.fieldPaths=updatedAt`, {cache:'no-store'}); }
+  try{ r = await pedir(`${base||FB_BASE}/${docName}?key=${FB_API_KEY}&mask.fieldPaths=updatedAt`, {cache:'no-store'}); }
   catch(e){ return {ok:false}; }
   const err = r.json && r.json.error;
   if(r.status===404 && err && err.status==='NOT_FOUND'){ anotarHoraServidor(r.fecha, r.viaje); return {ok:true, existe:false, version:null}; }
@@ -1760,7 +1763,7 @@ function alVolverAMirar(){
     repintarLoQueDependeDeLaHora();
     programarMinuto();
     vigilarReloj();
-    if(!enIngreso()) return;
+    if(!enIngreso()){ traerCierreNochero(); return; }
     const x = relojMono(), ahora = isFinite(x) ? x : Date.now();
     if(_ultimaPuestaAlDia!==null && ahora >= _ultimaPuestaAlDia && ahora - _ultimaPuestaAlDia < 15000) return;   // no más de una consulta cada 15 segundos
     ponerAlDiaIngreso();
@@ -1894,6 +1897,7 @@ async function abrirPlanilla(Tn, vuelta){
   else if(alDia.length) toast(`Actualicé el Inicial de ${alDia.length} pico${alDia.length>1?'s':''} con el cierre de la planilla ${pStr(alDia[0].planilla)}`,'success');
   if(r.elegir) ofrecerEspejo(r.elegir);
   revisarAnterior();
+  traerCierreNochero();
   // Borradores sueltos de planillas que ya están cerradas: se limpian por detrás
   if(r.superados && r.superados.length) limpiarBorradoresSuperados(r.superados);
   return true;
@@ -2158,6 +2162,13 @@ function limpiarEspejosViejos(){
   }catch(e){}
 }
 
+// Cuándo se tocó por última vez: el borrador trae el instante; la cerrada, su día y la hora de cierre
+function momentoPlanilla(p){
+  if(typeof p.ts==='number') return p.ts;
+  const h = /^(\d{1,2}):(\d{2})$/.exec(String(p.hora||'')), empieza = {'mañana':6, 'tarde':14, 'noche':22}[p.turno], dia = Date.parse(p.fk+'T00:00:00-03:00');
+  if(!h || !empieza || !dia) return 0;
+  return dia + ((Number(h[1]) < empieza-2 ? 1440 : 0) + Number(h[1])*60 + Number(h[2]))*60000;      // cerró al día siguiente
+}
 // Carga TODO lo necesario para mostrar la planilla Tn. Devuelve {ok:false, error} si algo no
 // se pudo leer, y en ese caso NO cambia nada de lo que hay en pantalla.
 async function cargarEstadoTurno(Tn){
@@ -2203,6 +2214,10 @@ async function cargarEstadoTurno(Tn){
   // Nos quedamos SOLO con los combustibles vigentes: un producto que dejó de existir
   // (el viejo "Nafta Super C", por ejemplo) no se arrastra más de turno en turno.
   const vigentes = {}; PRODUCTOS.forEach(p=>vigentes[p] = Number((rp.datos||{})[p])||0);
+  // Si los de la planilla anterior son más nuevos que los guardados (se cortó internet justo después de
+  // cerrarla, o todavía no cerró), valen esos.
+  const previa = [cerrados, draft].map(d=>d[`T${Tn.num-1}`]).find(x=>esMapa(x) && esMapa(x.precios));
+  if(previa && momentoPlanilla(previa) > (Date.parse(rp.version)||0)) PRODUCTOS.forEach(p=>{ const v = Number(previa.precios[p])||0; if(v>0) vigentes[p] = v; });
   kerosenoActivo = !!(rk.datos && rk.datos.activo);
   const remotoTxt = (draft[key]!==undefined) ? JSON.stringify(draft[key]) : null;
   _huellaBorr[key] = remotoTxt;
@@ -3521,6 +3536,64 @@ function actualizarSobre(idx, el){
   devolverCursor();
 }
 
+// ═══════════════════════════════════════════════════
+// LA VENTA NOCHERO, CONTRA EL CIERRE DE STOCK NOCHERO
+// La Venta Nochero que se carga acá es el total con que cerró la otra plataforma: se muestra ese
+// total y se avisa si no coincide. Nunca frena el cierre ni cambia nada solo, y si no se pudo
+// leer no dice nada.
+// ═══════════════════════════════════════════════════
+let _cierresNoch = null;           // {version, datos}: lo último que se leyó
+let _leyendoNoch = null, _miradaNoch = 0;
+function traerCierreNochero(forzar){
+  if(!_estadoDe || !currentUser || turnosCerrados[_estadoDe] || esPlanillaCortada(T.num)) return Promise.resolve();
+  if(_leyendoNoch) return _leyendoNoch;
+  if(!forzar && Math.abs(Date.now()-_miradaNoch) < 3000) return Promise.resolve();          // volver a la ventana dispara varios avisos juntos
+  _miradaNoch = Date.now();
+  _leyendoNoch = (async ()=>{
+    try{
+      // Primero solo la marca de modificación (unos 250 bytes): la lista se baja únicamente si cambió
+      const v = await fbVersion('cierres', FB_BASE_NOCHERO);
+      if(!v.ok || (_cierresNoch && _cierresNoch.version===v.version)) return;
+      const r = await fbLeer('cierres', FB_BASE_NOCHERO);
+      if(r.ok) _cierresNoch = {version:r.version, datos:(r.datos && typeof r.datos==='object') ? r.datos : {}};
+    }catch(e){ console.warn('traerCierreNochero:', e); }
+    finally{ _leyendoNoch = null; pintarCierreNochero(); }
+  })();
+  return _leyendoNoch;
+}
+// Cuánto corresponde cargar en esta planilla. null: Stock Nochero todavía no cerró; undefined: no se pudo saber, o no va.
+function ventaNocheroQueVa(){
+  if(!_estadoDe || !_cierresNoch || turnosCerrados[_estadoDe] || esPlanillaCortada(T.num)) return undefined;
+  // Un turno cortado por cambio de precio son varias planillas acá y un solo cierre en Stock Nochero
+  let total = null, antes = 0;
+  for(let n=T.num; n===T.num || esPlanillaCortada(n); n--){
+    const suyo = _cierresNoch.datos['T'+n], aca = turnosCerrados['T'+n];
+    if(suyo){
+      if(typeof suyo.totalM!=='number' || (suyo.fk && (suyo.fk!==T.fk || suyo.ti!==T.ti))) return undefined;
+      total = (total||0) + suyo.totalM;
+    }
+    if(n===T.num) continue;
+    if(!aca) return undefined;
+    antes += Number((aca.pagos||{}).ventaNochero)||0;
+  }
+  if(total===null) return null;
+  total = Math.round(total);                   // acá se carga sin centavos
+  return {total, antes, va:total-antes};
+}
+function difVentaNochero(v){ const d = (pagos.ventaNochero||0) - v.va; return `${regPlata(Math.abs(d))} de ${d>0?'más':'menos'}`; }
+function cerroNocheroTxt(v){
+  return `Stock Nochero cerró con <strong>${regPlata(v.total)}</strong>` + (v.antes ? `, y ${regPlata(v.antes)} ya van en la planilla anterior: acá, <strong>${regPlata(v.va)}</strong>` : '');
+}
+function cierreNocheroHtml(){
+  const v = ventaNocheroQueVa();
+  if(v===undefined) return '';
+  if(v===null) return '<span style="color:#6b7280">Stock Nochero todavía no cerró esta planilla</span>';
+  if(pagos.ventaNochero===v.va) return '<span style="color:#27500A">✓ Coincide con Stock Nochero</span>';
+  if(pagos.ventaNochero==null) return `<span style="color:#374151">${cerroNocheroTxt(v)}</span>`;
+  return `<span class="vn-mal" style="padding:2px 12px;border-radius:8px;background:#FAEEDA;color:#633806"><strong>⚠ No coincide: hay ${difVentaNochero(v)}</strong><br>${cerroNocheroTxt(v)}</span>`;
+}
+function pintarCierreNochero(){ const el = document.getElementById('vn-nochero'); if(el) ponerSiCambio(el, cierreNocheroHtml()); }
+
 function actualizarPago(id, el){
   if(celdaSinCambios(el)){ devolverCursor(); return; }
   if(id==='ventaNochero'){
@@ -3689,15 +3762,16 @@ function renderTotales(){
         <div class="efectivo-box-label" style="margin-bottom:2px"><i class="ti ti-cash"></i> DINERO EN EFECTIVO <span style="font-weight:400;text-transform:none">(suma de sobres)</span></div>
         <div style="font-size:26px;font-weight:800;color:#0C447C">$${efectivoIngresado.toLocaleString('es-AR',{maximumFractionDigits:0})}</div>
       </div>
-      <div style="margin-top:12px;padding:12px;border-radius:10px;border:2px solid ${pagos.ventaNochero!=null?'#3B6D11':'#A32D2D'};background:${pagos.ventaNochero!=null?'#EAF3DE':'#FCEBEB'}">
-        <div style="font-size:12px;font-weight:800;margin-bottom:6px;color:${pagos.ventaNochero!=null?'#27500A':'#A32D2D'}"><span class="cascada-signo">−</span>VENTA NOCHERO ${pagos.ventaNochero!=null?'✓ informada':'⚠ SIN INFORMAR — obligatoria (cargá 0 si no hubo)'}</div>
+      <div class="vn-caja" style="margin-top:12px;padding:12px;border-radius:10px;border:2px solid ${pagos.ventaNochero!=null?'#3B6D11':'#A32D2D'};background:${pagos.ventaNochero!=null?'#EAF3DE':'#FCEBEB'}">
+        <div class="vn-titulo" style="font-size:12px;font-weight:800;margin-bottom:6px;color:${pagos.ventaNochero!=null?'#27500A':'#A32D2D'}"><span class="cascada-signo">−</span>VENTA NOCHERO ${pagos.ventaNochero!=null?'<span class="vn-ok">✓ informada</span>':'⚠ SIN INFORMAR — obligatoria (cargá 0 si no hubo)'}</div>
         <div class="precio-input-wrap" style="max-width:180px;margin:0 auto">
           <span class="peso-sign">$</span>
           <input type="text" inputmode="numeric" class="${pagos.ventaNochero!=null?'campo-cargado':'campo-vacio'}" autocomplete="off" id="pago_ventaNochero" placeholder="0"
             style="text-align:center;padding-left:26px;${pagos.ventaNochero==null?'border-color:#A32D2D':''}"
             value="${pagos.ventaNochero!=null?formatMiles(pagos.ventaNochero):''}" ${cerrado?'disabled':''}
-            oninput="onMilesInput(this)" onblur="actualizarPago('ventaNochero',this)" onkeydown="if(event.key==='Enter'){event.preventDefault();this.blur();}">
+            oninput="onMilesInput(this)" onfocus="traerCierreNochero()" onblur="actualizarPago('ventaNochero',this)" onkeydown="if(event.key==='Enter'){event.preventDefault();this.blur();}">
         </div>
+        <div id="vn-nochero" style="margin-top:6px;min-height:42px;display:flex;align-items:center;justify-content:center;text-align:center;font-size:12.5px;line-height:1.5">${cierreNocheroHtml()}</div>
       </div>
     </div>`;
   renderPagosVarios();
@@ -3813,7 +3887,8 @@ async function confirmarCierre(opciones){
   // Se trae lo último de la base: puede que la planilla anterior haya cerrado recién (y haya
   // que poner al día los Iniciales), o que esta misma ya la haya cerrado otra pantalla.
   // Para un corte se mira además que nadie haya empezado una planilla posterior.
-  const [rc, rdc] = await Promise.all([fbLeer('turnosCerrados'), fbLeer('draftActual')]);
+  // De paso se mira con cuánto cerró Stock Nochero. Eso no demora ni frena el cierre: si tarda, se sigue.
+  const [rc, rdc] = await Promise.all([fbLeer('turnosCerrados'), fbLeer('draftActual'), conCorte ? null : Promise.race([traerCierreNochero(true), dormir(3000)])]);
   if(_estadoDe!==key) return;
   if(conCorte && rc.ok && !rdc.ok){ rc.ok = false; rc.error = rdc.error; }
   if(!rc.ok){
@@ -3883,6 +3958,9 @@ async function confirmarCierre(opciones){
     ? `<div style="background:#FCEBEB;color:#A32D2D;border-radius:8px;padding:10px 14px;margin-bottom:12px;font-size:13px;font-weight:700;text-align:left"><i class="ti ti-alert-triangle"></i> NO cargaste el Efectivo (contado a mano). Si cerrás así, va a quedar registrado un faltante por el total del efectivo esperado.</div>` : '';
   // Lo que conviene mirar antes de confirmar, todo junto y a la vista
   const paraRevisar = [];
+  const vn = conCorte ? undefined : ventaNocheroQueVa();
+  if(vn && pagos.ventaNochero!==vn.va) paraRevisar.push(`La <strong>Venta Nochero no coincide</strong>: pusiste <strong>${regPlata(pagos.ventaNochero)}</strong>, hay ${difVentaNochero(vn)}. ${cerroNocheroTxt(vn)}.`);
+  else if(vn===null) paraRevisar.push('<strong>Stock Nochero</strong> todavía no cerró esta planilla: la Venta Nochero sale de ese cierre.');
   if(alDia.length) paraRevisar.push(`Se actualizó el <strong>Inicial</strong> de ${alDia.length} pico${alDia.length>1?'s':''} (${alDia.map(x=>x.pico).join(', ')}) con el cierre de la planilla ${pStr(alDia[0].planilla)}, que cerró después de que abriste esta. Los totales de abajo ya lo tienen en cuenta.`);
   if(T.num-1>=P0 && !turnosCerrados[`T${T.num-1}`]) {
     const a = anteriorSinCerrar();
@@ -5454,6 +5532,29 @@ function regGuardarTanda(c, t){
   try{ localStorage.setItem(c, txt); delete _regMem[c]; }catch(e){ _regMem[c] = txt; }
 }
 function regQuitarTanda(c){ delete _regMem[c]; delete _regMias[c]; try{ localStorage.removeItem(c); }catch(e){} }
+function regNueva(){
+  const eq = regEquipo(), id = 'registro_'+regFechaHora(ahoraReal()).sello+'_'+eq+'_'+Math.random().toString(36).slice(2,8).padEnd(6,'0');
+  _regMias[REG_PREFIJO+id] = true;
+  return {clave:REG_PREFIJO+id, tanda:{id, act:Date.now(), v:1, app:REG_APP, eq, ap:regAparato(), prev:regEncadenar(id), ev:[]}};
+}
+// Cada tanda nombra a la anterior de este equipo
+function regEncadenar(id){
+  let prev = '';
+  try{ prev = localStorage.getItem('vm_reg_ultima') || ''; localStorage.setItem('vm_reg_ultima', id); }catch(_){}
+  return prev===id ? '' : prev;
+}
+// Las dos plataformas suben lo pendiente de cualquiera. Si la otra subió esta tanda cuando acá todavía se le
+// sumaban hechos, los que no llegaron a la base van en una continuación. Su nombre sale del de la tanda: si las dos
+// pestañas la arman a la vez, es la misma.
+function regContinuar(t, guardada){
+  const ya = (guardada && Array.isArray(guardada.ev)) ? guardada.ev : [];
+  const faltan = t.ev.filter((x,i)=>!ya[i] || (x.t>ya[i].t && JSON.stringify(x)!==JSON.stringify(ya[i])));
+  if(!faltan.length) return;
+  const id = t.id+'_'+ya.length, clave = REG_PREFIJO+id, otra = regLeerTanda(clave);
+  if(otra && otra.ev.length>=faltan.length) return;
+  _regMias[clave] = true;
+  regGuardarTanda(clave, Object.assign({}, t, {id, act:Date.now(), prev:otra ? otra.prev : regEncadenar(id), ev:faltan}));
+}
 
 // Anota un hecho. No tira nunca y no espera a nada.
 function regAnotar(e, datos, quien){
@@ -5461,11 +5562,7 @@ function regAnotar(e, datos, quien){
     const ev = Object.assign({t:Math.round(ahoraReal()), q:(quien!==undefined && quien!==null) ? quien : (currentUser ? currentUser.name : ''), e}, datos||{});
     if(!_regAbierta){
       if(regClaves().length >= REG_MAX_COLA) return;
-      const eq = regEquipo(), id = 'registro_'+regFechaHora(ahoraReal()).sello+'_'+eq+'_'+Math.random().toString(36).slice(2,8).padEnd(6,'0');
-      let prev = '';
-      try{ prev = localStorage.getItem('vm_reg_ultima') || ''; localStorage.setItem('vm_reg_ultima', id); }catch(_){}
-      _regAbierta = {clave:REG_PREFIJO+id, tanda:{id, act:Date.now(), v:1, app:REG_APP, eq, ap:regAparato(), prev, ev:[]}};
-      _regMias[_regAbierta.clave] = true;
+      _regAbierta = regNueva();
     }
     const t = _regAbierta.tanda, ult = t.ev[t.ev.length-1];
     // Varios cambios seguidos de la misma persona en la misma planilla van en un solo renglón
@@ -5501,7 +5598,11 @@ async function regSubir(){
       const texto = JSON.stringify(cuerpo);
       let r = await fbEscribirUnaVez(t.id, texto, REG_BASE, {noExiste:true});
       if(!r.ok && !r.conflicto && !r.incierto && r.status===400) r = await fbEscribirUnaVez(t.id, texto, REG_BASE, null);
-      if(r.ok || r.conflicto){ regQuitarTanda(c); continue; }
+      if(r.conflicto){                                                                   // ya estaba: ¿con todo?
+        const b = await fbLeer(t.id, REG_BASE);
+        if(b.ok){ regContinuar(t, b.datos); r = {ok:true}; } else r = {incierto:true};
+      }
+      if(r.ok){ if(JSON.stringify(regLeerTanda(c))===JSON.stringify(t)) regQuitarTanda(c); continue; }      // si mientras subía se le sumó algo, queda para la vuelta siguiente
       _regFreno = Date.now() + (r.incierto ? 20000 : 600000);                            // sin conexión, o la base no lo acepta
       break;
     }
@@ -5581,6 +5682,28 @@ function regSenales(tandas, hechos){
   });
   agrupar(viejo.filter(h=>h.e==='carga' && h.o && h.o!==h.q), h=>h.app+h.q+'|'+h.o+'|'+h.p).forEach(l=>{
     add(2, l[l.length-1].t, `<b>${regEsc(l[0].q)}</b> cambió la planilla <b>${regPl(l[0].p)}</b> que estaba cargando <b>${regEsc(l[0].o)}</b> (${l.reduce((n,h)=>n+h.ch.length,0)} cambios)`);
+  });
+  // La venta del Nochero que se cargó en Combustibles, contra el cierre de Stock Nochero de la misma planilla
+  const vc = {}, vn = {};
+  tandas.flatMap(t=>t.ev.filter(Boolean).map(e=>({app:t.app, e}))).sort((a,b)=>a.e.t-b.e.t).forEach(({app, e})=>{
+    const p = Number(e.p), correccion = e.e==='carga' && !!e.corr;
+    if(app==='C'){
+      if(e.e==='cierre') vc[p] = {t:e.t, q:e.q, v:Number(e.vn), corte:!!e.corte};            // sin el dato (versiones viejas) queda NaN: no se compara
+      else if(correccion && vc[p]) (e.ch||[]).forEach(c=>{ if(c.c==='Venta nochero') vc[p].v = Number(c.d)||0; });
+      else if(e.e==='reapertura' || e.e==='eliminado') delete vc[p];
+    } else if(e.e==='cierre') vn[p] = Number(e.tot);
+    else if(correccion || e.e==='reapertura' || e.e==='eliminado') delete vn[p];            // se tocó después del cierre: acá no se sabe en cuánto quedó
+  });
+  Object.keys(vc).map(Number).forEach(p=>{
+    const c = vc[p];
+    if(c.corte || !regEnRango(c.t)) return;
+    let v = 0, tot = NaN;                      // un turno cortado por cambio de precio son varias planillas y un solo cierre en Stock Nochero
+    for(let n=p; n===p || esPlanillaCortada(n); n--){
+      v += vc[n] ? vc[n].v : NaN;
+      if(vn[n]!==undefined) tot = (tot||0) + vn[n];
+    }
+    const dif = Math.round(v - tot);           // si falta alguno de los datos queda NaN: no se dice nada
+    if(dif) add(2, c.t, `En la <b>${regPl(p)}</b>, <b>${regEsc(c.q)}</b> puso ${regPlata(v)} de Venta Nochero y Stock Nochero cerró con ${regPlata(tot)}: ${regPlata(Math.abs(dif))} de ${dif>0?'más':'menos'}`);
   });
   // Lecturas iniciales que no son las del cierre anterior, y precios: cuenta cómo quedaron, no las idas y vueltas
   agrupar(viejo.filter(h=>h.e==='carga' && h.app==='C'), h=>h.p).forEach(l=>{
@@ -5728,7 +5851,7 @@ function regCambiosPlanilla(a, b){
   lista(pa.pagosVarios, pb.pagosVarios, r=>'Pago en efectivo a '+r.a, r=>regPlata(r.importe));
   return l;
 }
-function regResumenTurno(c){ return Object.assign({p:c.planilla, tot:Math.round(c.totalCombustibles||0), ef:(c.pagos||{}).efectivo||0, dif:Math.round(c.diferencia||0)}, c.corte===true ? {corte:1} : {}); }
+function regResumenTurno(c){ return Object.assign({p:c.planilla, tot:Math.round(c.totalCombustibles||0), ef:(c.pagos||{}).efectivo||0, dif:Math.round(c.diferencia||0), vn:Number((c.pagos||{}).ventaNochero)||0}, c.corte===true ? {corte:1} : {}); }
 function regNombreUsuario(uid){ return (USERS.find(u=>u.id===uid)||{}).name || uid; }
 // Se llama desde fbActualizar, el lugar por donde pasa todo lo que se guarda: así no hay cambio que no quede anotado.
 // De quién y de cuándo es lo que espera para subir. Si antes de que suba lo de uno sigue cargando otro,
